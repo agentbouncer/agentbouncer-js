@@ -1,395 +1,557 @@
-import {
-    AgentBouncerDeniedError,
-    AgentBouncerError,
-  } from "./errors.js";
-  
-  import {
-    collectVerificationHeaders,
-  } from "./headers.js";
-  
-  import type {
-    AgentBouncerClientOptions,
-    AgentBouncerVerificationResult,
-    VerifyPayloadOptions,
-    VerifyRequestOptions,
-  } from "./types.js";
+// SDK/src/client.ts
+import { AgentBouncerDeniedError } from "./errors.js";
+import { collectVerificationHeaders } from "./headers.js";
+import { verifyRequestContentDigest } from "./digest.js";
+import { PolicyBundleManager } from "./bundle-manager.js";
+import { MemoryReplayStore } from "./replay-store.js";
+import { extractClientIp, MemoryRateLimitStore, type AgentBouncerRateLimitStore } from "./rate-limit.js";
+import { TelemetryBuffer } from "./telemetry.js";
+import { verifyLocally } from "./local-verifier.js";
+import type {
+  AgentBouncerClientOptions,
+  AgentBouncerVerificationResult,
+  ReportAgentFeedbackOptions,
+  ReportAgentFeedbackResult,
+  VerifyRequestOptions,
+} from "./types.js";
 
-  import { verifyRequestContentDigest } from "./digest.js";  
-  
-  const DEFAULT_VERIFY_URL =
-    "https://agentbouncer.io/api/v1/verify";
-  
-  const DEFAULT_TIMEOUT_MS = 5_000;
-  
-  function normalizeOrigin(origin: string) {
-    return origin.replace(/\/+$/, "");
+const SDK_VERSION = "1.0.0";
+
+function extractBearer(value: string | null): string | null {
+  if (!value) {
+    return null;
   }
 
-  function extractBearerToken(
-    value: string | null | undefined
-  ) {
-    if (!value) {
-      return null;
-    }
-  
-    const trimmed = value.trim();
-  
-    const match = trimmed.match(
-      /^Bearer\s+(.+)$/i
-    );
-  
-    return match?.[1]?.trim() || trimmed;
-  }  
-  
-  function resolveTargetUrl(params: {
-    request: Request;
-    targetUrl?: string;
-    publicOrigin?: string;
-  }) {
-    if (params.targetUrl) {
-      return params.targetUrl;
-    }
-  
-    if (!params.publicOrigin) {
-      return params.request.url;
-    }
-  
-    const incomingUrl = new URL(params.request.url);
-    const publicOrigin = normalizeOrigin(params.publicOrigin);
-  
-    return `${publicOrigin}${incomingUrl.pathname}${incomingUrl.search}`;
+  const match = /^Bearer[ \t]+([^\s]+)$/i.exec(value);
+  const token = match?.[1];
+
+  if (token === undefined) {
+    throw new Error("malformed_authorization");
   }
-  
-  function headersToObject(headers?: HeadersInit) {
-    if (!headers) {
-      return {};
-    }
-  
-    return Object.fromEntries(new Headers(headers).entries());
+
+  return token;
+}
+
+function targetUrl(request: Request, explicit: string | undefined, publicOrigin: string | undefined) {
+  if (explicit) {
+    return explicit;
   }
-  
-  export class AgentBouncer {
-    private readonly apiKey: string;
-    private readonly verifyUrl: string;
-    private readonly publicOrigin?: string;
-    private readonly timeoutMs: number;
-    private readonly fetchImplementation: typeof globalThis.fetch;
-    private readonly validateContentDigest: boolean;
-  
-    constructor(options: AgentBouncerClientOptions) {
-      if (!options.apiKey?.trim()) {
-        throw new AgentBouncerError(
-          "AgentBouncer API key is required.",
-          {
-            code: "missing_api_key",
-          }
-        );
-      }
-  
-      this.apiKey = options.apiKey.trim();
-      this.verifyUrl =
-        options.verifyUrl?.trim() || DEFAULT_VERIFY_URL;
-      this.publicOrigin = options.publicOrigin;
-      this.timeoutMs =
-        options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-      this.fetchImplementation =
-        options.fetch ?? globalThis.fetch;
-      this.validateContentDigest =
-        options.validateContentDigest !== false;        
-  
-      if (!this.fetchImplementation) {
-        throw new AgentBouncerError(
-          "A fetch implementation is required.",
-          {
-            code: "missing_fetch",
-          }
-        );
+
+  if (!publicOrigin) {
+    return request.url;
+  }
+
+  const incoming = new URL(request.url);
+  return new URL(publicOrigin).origin + incoming.pathname + incoming.search;
+}
+
+export class AgentBouncer {
+  private readonly bundleManager: PolicyBundleManager;
+  private readonly telemetry: TelemetryBuffer | null;
+  private readonly replayStore;
+  private readonly rateLimitStore: AgentBouncerRateLimitStore;
+  private readonly localBlockedIps = new Map<string, number>();
+  private readonly controlPlane: string;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private closed = false;
+
+  private constructor(private readonly options: AgentBouncerClientOptions) {
+    if (!options.apiKey?.trim() || !options.projectId?.trim()) {
+      throw new Error("api_key_and_project_id_required");
+    }
+
+    const fetchImplementation = options.fetch ?? globalThis.fetch;
+    const controlPlane = (options.controlPlaneUrl ?? "https://app.agentbouncer.io").replace(/\/+$/, "");
+    const controlUrl = new URL(controlPlane);
+
+    if (
+      controlUrl.protocol !== "https:" ||
+      controlUrl.username ||
+      controlUrl.password ||
+      controlUrl.search ||
+      controlUrl.hash
+    ) {
+      throw new Error("invalid_control_plane_url");
+    }
+
+    this.controlPlane = controlPlane;
+    this.fetchImpl = fetchImplementation;
+    this.replayStore = options.replayStore ?? new MemoryReplayStore();
+    this.rateLimitStore = options.rateLimit?.store ?? new MemoryRateLimitStore();
+    this.bundleManager = new PolicyBundleManager({
+      apiKey: options.apiKey.trim(),
+      projectId: options.projectId,
+      bundleIssuer: options.bundleIssuer ?? controlPlane,
+      bundleUrl: `${controlPlane}/api/v1/policy-bundle`,
+      trustedBundlePublicKeys: options.trustedBundlePublicKeys,
+      snapshotStore: options.snapshotStore,
+      bootstrapSignedBundle: options.bootstrapSignedBundle,
+      syncIntervalMs: options.syncIntervalMs ?? 30_000,
+      maxOfflineMs: options.maxOfflineMs ?? 24 * 60 * 60 * 1000,
+      fetch: fetchImplementation,
+      onSyncError: options.onSyncError,
+    });
+
+    this.telemetry =
+      options.telemetry === true
+        ? new TelemetryBuffer({
+            apiKey: options.apiKey.trim(),
+            telemetryUrl: `${controlPlane}/api/v1/telemetry/batch`,
+            flushIntervalMs: options.telemetryFlushIntervalMs ?? 5000,
+            maxEntries: options.telemetryMaxEntries ?? 500,
+            fetch: fetchImplementation,
+            sdkVersion: SDK_VERSION,
+          })
+        : null;
+  }
+
+  static async create(options: AgentBouncerClientOptions) {
+    const client = new AgentBouncer(options);
+
+    try {
+      await client.bundleManager.start();
+      client.telemetry?.start();
+      return client;
+    } catch (error) {
+      await client.bundleManager.close();
+      throw error;
+    }
+  }
+
+  async refreshPolicies() {
+    await this.bundleManager.refresh();
+  }
+
+  private reportBlockedIp(ip: string, reason: string, autoBlockMinutes: number) {
+    if (autoBlockMinutes <= 0) return;
+
+    const expiresAtMs = Date.now() + autoBlockMinutes * 60_000;
+    const existing = this.localBlockedIps.get(ip);
+
+    if (existing && existing > Date.now() + 10_000) return;
+
+    this.localBlockedIps.set(ip, expiresAtMs);
+
+    if (this.localBlockedIps.size > 5000) {
+      const now = Date.now();
+
+      for (const [k, exp] of this.localBlockedIps) {
+        if (exp <= now) this.localBlockedIps.delete(k);
       }
     }
-    async verify(
-      options: VerifyRequestOptions
-    ): Promise<AgentBouncerVerificationResult> {
-      const { request } = options;
-    
-      const targetUrl = resolveTargetUrl({
-        request,
-        targetUrl: options.targetUrl,
-        publicOrigin: this.publicOrigin,
+
+    void this.fetchImpl(`${this.controlPlane}/api/v1/ddos/report-block`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${this.options.apiKey.trim()}`,
+      },
+      body: JSON.stringify({ ip, reason, durationMinutes: autoBlockMinutes }),
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => {});
+  }
+
+  async verify(options: VerifyRequestOptions): Promise<AgentBouncerVerificationResult> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const url = targetUrl(options.request, options.targetUrl, this.options.publicOrigin);
+
+    let snapshot;
+
+    try {
+      snapshot = this.bundleManager.getSnapshot();
+    } catch {
+      return this.record({
+        verified: false,
+        allowed: false,
+        reason: "policy_snapshot_unavailable",
+        checks: { policy: "blocked" },
       });
-    
-      const headers =
-        collectVerificationHeaders(
-          request.headers,
-          options.headers
-        );
-    
-      const shouldValidateDigest =
-        options.validateContentDigest ??
-        this.validateContentDigest;
-    
-      const digestCheck =
-        shouldValidateDigest
-          ? await verifyRequestContentDigest(
-              request
-            )
-          : {
-              present: Boolean(
-                request.headers.get(
-                  "content-digest"
-                )
-              ),
-              valid: null,
-              contentDigest:
-                request.headers.get(
-                  "content-digest"
-                ),
-            };
-    
-      if (
-        digestCheck.present &&
-        digestCheck.valid === false
-      ) {
-        return {
+    }
+
+    const record = (result: AgentBouncerVerificationResult) => {
+      const wouldBlock = !result.allowed;
+      const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY";
+
+      const normalized: AgentBouncerVerificationResult = {
+        ...result,
+        allowed: monitorOnly ? true : result.allowed,
+        reason: monitorOnly ? null : result.reason,
+        request: result.request ?? {
+          method: options.request.method,
+          path: new URL(url).pathname,
+          action: options.action ?? null,
+          tool: options.tool ?? null,
+          expectedTag: options.expectedTag ?? null,
+          tag: null,
+        },
+        policy: {
+          ...result.policy,
+          mode: snapshot.bundle.project.policyMode,
+          wouldBlockReason: wouldBlock
+            ? (result.reason ?? result.policy?.wouldBlockReason ?? "access_denied")
+            : null,
+        },
+        checks: {
+          ...result.checks,
+          policy:
+            monitorOnly && wouldBlock
+              ? "monitor_only"
+              : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
+        },
+      };
+
+      if (monitorOnly) {
+        delete normalized.hint;
+      }
+
+      return this.record(normalized);
+    };
+
+    const bundleDdos = snapshot.bundle.project.ddos;
+    const rlOverride = this.options.rateLimit;
+    const ddosEnabled = rlOverride !== undefined ? true : (bundleDdos?.enabled ?? false);
+
+    const windowMs = rlOverride?.windowMs ?? (bundleDdos?.windowSeconds ?? 60) * 1000;
+    const anonLimit = rlOverride?.maxRequestsPerIp ?? bundleDdos?.maxRequestsPerIp ?? 60;
+    const ceilingLimit = Math.max(
+      anonLimit,
+      rlOverride?.verifiedMaxRequestsPerIp ?? bundleDdos?.verifiedMaxRequestsPerIp ?? 300,
+    );
+    const autoBlockMinutes = bundleDdos?.autoBlockMinutes ?? 0;
+
+    const clientIp =
+      ddosEnabled || (bundleDdos?.blockedIps.length ?? 0) > 0
+        ? (options.clientIp?.trim() ||
+          extractClientIp(
+            options.request.headers,
+            rlOverride?.ipHeader,
+            rlOverride?.trustProxyHeaders === true,
+          ))
+        : null;
+
+    if (clientIp) {
+      const now = Date.now();
+      const localExp = this.localBlockedIps.get(clientIp);
+
+      if (localExp !== undefined && localExp <= now) {
+        this.localBlockedIps.delete(clientIp);
+      }
+
+      const isBlockedInBundle = bundleDdos?.blockedIps.includes(clientIp) ?? false;
+      const isBlockedLocally = localExp !== undefined && localExp > now;
+
+      if (!isBlockedInBundle && isBlockedLocally && snapshot.fresh) {
+        this.localBlockedIps.delete(clientIp);
+      } else if (isBlockedInBundle || isBlockedLocally) {
+        const retryAfter = isBlockedLocally ? Math.max(1, Math.ceil((localExp - now) / 1000)) : 60;
+
+        return record({
           verified: false,
           allowed: false,
-          reason:
-            "content_digest_mismatch",
-          detail:
-            "Content-Digest does not match the actual request body.",
-          checks: {
-            signature: "unknown",
-            timestamp: "unknown",
-            replay: "unknown",
-            provider: "unknown",
-            policy: "blocked",
-            contentDigest: "invalid",
-          },
-          request: {
-            method: request.method,
-            path: new URL(
-              targetUrl
-            ).pathname,
-            action:
-              options.action ?? null,
-            tool: options.tool ?? null,
-            expectedTag:
-              options.expectedTag ?? null,
-          },
-        };
+          reason: "ip_blocked",
+          retryAfterSeconds: retryAfter,
+          checks: { rateLimit: "blocked", policy: "blocked" },
+        });
       }
-    
-      const userToken =
-        options.userToken ??
-        (
-          options.forwardAuthorization ===
-          false
-            ? null
-            : extractBearerToken(
-                request.headers.get(
-                  "authorization"
-                )
-              )
-        );
-    
-      return this.verifyPayload({
-        url: targetUrl,
-        method: request.method,
-        headers,
-    
-        bodyDigest:
-          digestCheck.contentDigest,
-    
-        expectedTag:
-          options.expectedTag ?? null,
-    
-        action:
-          options.action ?? null,
-    
-        tool:
-          options.tool ?? null,
-    
-        userAgent:
-          request.headers.get(
-            "user-agent"
-          ),
-    
-        userToken,
+    }
+
+    if (ddosEnabled && clientIp) {
+      const preDecision = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
+
+      if (!preDecision.allowed) {
+        this.reportBlockedIp(clientIp, "rate_limit_ceiling_exceeded", autoBlockMinutes);
+
+        return record({
+          verified: false,
+          allowed: false,
+          reason: "rate_limit_exceeded",
+          retryAfterSeconds: preDecision.retryAfterSeconds,
+          checks: { rateLimit: "exceeded", policy: "blocked" },
+        });
+      }
+    }
+
+    let digest;
+
+    try {
+      digest = await verifyRequestContentDigest(options.request, this.options.maxBodyBytes ?? 1024 * 1024);
+    } catch {
+      return record({
+        verified: false,
+        allowed: false,
+        reason: "request_body_verification_failed",
+        checks: { contentDigest: "invalid", policy: "blocked" },
       });
     }
 
-    async verifyPayload(
-      options: VerifyPayloadOptions
-    ): Promise<AgentBouncerVerificationResult> {
-      const headers = headersToObject(options.headers);
-      const optionHeaders = new Headers(options.headers);
-      const payload = {
-        url: options.url,
-        method: options.method ?? "GET",
-        headers,
-      
-        bodyDigest:
-          options.bodyDigest ??
-          optionHeaders.get(
-            "content-digest"
-          ),
-      
-        signature:
-          options.signature ??
-          optionHeaders.get(
-            "signature"
-          ),
-      
-        signatureInput:
-          options.signatureInput ??
-          optionHeaders.get(
-            "signature-input"
-          ),
-      
-        signatureAgent:
-          options.signatureAgent ??
-          optionHeaders.get(
-            "signature-agent"
-          ),
-      
-        expectedTag:
-          options.expectedTag ?? null,
-      
-        action:
-          options.action ?? null,
-      
-        tool:
-          options.tool ?? null,
-      
-        userAgent:
-          options.userAgent ??
-          optionHeaders.get(
-            "user-agent"
-          ),
-      };
-  
-      const controller = new AbortController();
-  
-      const timeout = setTimeout(() => {
-        controller.abort();
-      }, this.timeoutMs);
-      const requestHeaders:
-      Record<string, string> = {
-        "content-type":
-          "application/json",
-    
-        accept:
-          "application/json",
-    
-        authorization:
-          `Bearer ${this.apiKey}`,
-    
-        "user-agent":
-          "@agentbouncer/sdk/0.2.0",
-      };
-    
-    const normalizedUserToken =
-      extractBearerToken(
-        options.userToken
-      );
-    
-    if (normalizedUserToken) {
-      requestHeaders[
-        "x-agent-user-token"
-      ] =
-        `Bearer ${normalizedUserToken}`;
+    if (digest.present && digest.valid !== true) {
+      return record({
+        verified: false,
+        allowed: false,
+        reason: "content_digest_mismatch",
+        checks: { contentDigest: "invalid", policy: "blocked" },
+      });
     }
-      try {
-        const response =
-        await this.fetchImplementation(
-          this.verifyUrl,
-          {
-            method: "POST",
-            headers: requestHeaders,
-            body: JSON.stringify(
-              payload
-            ),
-            signal: controller.signal,
-            cache: "no-store",
-          }
-        );
-  
-        const result = await response
-          .json()
-          .catch(() => null) as AgentBouncerVerificationResult | null;
-  
-        if (!response.ok) {
-          throw new AgentBouncerError(
-            result?.detail ||
-              result?.reason ||
-              `AgentBouncer API returned HTTP ${response.status}.`,
-            {
-              code:
-                result?.reason ||
-                "agentbouncer_api_error",
-              status: response.status,
-            }
-          );
-        }
-  
-        if (
-          !result ||
-          typeof result.verified !== "boolean" ||
-          typeof result.allowed !== "boolean"
-        ) {
-          throw new AgentBouncerError(
-            "AgentBouncer returned an invalid response.",
-            {
-              code: "invalid_api_response",
-              status: response.status,
-            }
-          );
-        }
-  
-        return result;
-      } catch (error) {
-        if (error instanceof AgentBouncerError) {
-          throw error;
-        }
-  
-        if (
-          error instanceof Error &&
-          error.name === "AbortError"
-        ) {
-          throw new AgentBouncerError(
-            `AgentBouncer verification timed out after ${this.timeoutMs}ms.`,
-            {
-              code: "verification_timeout",
-              cause: error,
-            }
-          );
-        }
-  
-        throw new AgentBouncerError(
-          "Unable to contact AgentBouncer.",
-          {
-            code: "network_error",
-            cause: error,
-          }
-        );
-      } finally {
-        clearTimeout(timeout);
+
+    let userToken: string | null;
+
+    try {
+      userToken =
+        options.userToken !== undefined
+          ? options.userToken
+          : options.forwardAuthorization === false
+            ? null
+            : extractBearer(options.request.headers.get("authorization"));
+    } catch {
+      return record({
+        verified: false,
+        allowed: false,
+        reason: "malformed_authorization",
+        checks: { oauth: "invalid", policy: "blocked" },
+      });
+    }
+
+    const result = await verifyLocally({
+      bundle: snapshot.bundle,
+      snapshotFresh: snapshot.fresh,
+      replayStore: this.replayStore,
+      agentKitVerifier: this.options.agentKitVerifier,
+      passportVerifiers: this.options.passportVerifiers,
+      payload: {
+        url,
+        method: options.request.method,
+        headers: collectVerificationHeaders(options.request.headers),
+        bodyPresent: options.request.body !== null,
+        bodyDigest: digest.valid === true ? digest.contentDigest : null,
+        action: options.action ?? null,
+        tool: options.tool ?? null,
+        expectedTag: options.expectedTag ?? null,
+        userToken,
+      },
+    });
+
+    if (ddosEnabled && clientIp && !result.verified) {
+      const anonDecision = await this.rateLimitStore.consume(`anon:${clientIp}`, anonLimit, windowMs);
+
+      if (!anonDecision.allowed) {
+        this.reportBlockedIp(clientIp, "unverified_rate_limit_exceeded", autoBlockMinutes);
+
+        return record({
+          ...result,
+          allowed: false,
+          reason: "rate_limit_exceeded",
+          retryAfterSeconds: anonDecision.retryAfterSeconds,
+          checks: { ...result.checks, rateLimit: "exceeded", policy: "blocked" },
+        });
       }
     }
-    async require(
-      options: VerifyRequestOptions
-    ): Promise<AgentBouncerVerificationResult> {
-      const verification = await this.verify(options);
-    
-      if (!verification.allowed) {
-        throw new AgentBouncerDeniedError(verification);
+
+    return record(result);
+  }
+
+  async verifyBatchOperationInternal(
+    options: VerifyRequestOptions & { alreadyVerifiedFirstResult: AgentBouncerVerificationResult },
+  ): Promise<AgentBouncerVerificationResult> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const url = targetUrl(options.request, options.targetUrl, this.options.publicOrigin);
+
+    let snapshot;
+
+    try {
+      snapshot = this.bundleManager.getSnapshot();
+    } catch {
+      return this.record({
+        verified: false,
+        allowed: false,
+        reason: "policy_snapshot_unavailable",
+        checks: { policy: "blocked" },
+      });
+    }
+
+    let userToken: string | null = null;
+
+    try {
+      if (options.userToken !== undefined) {
+        userToken = options.userToken;
+      } else if (options.forwardAuthorization !== false) {
+        userToken = extractBearer(options.request.headers.get("authorization"));
       }
-    
-      return verification;
+    } catch {
+      return this.record({
+        verified: false,
+        allowed: false,
+        reason: "malformed_authorization",
+        checks: { oauth: "invalid", policy: "blocked" },
+      });
+    }
+
+    const digestHeader =
+      options.alreadyVerifiedFirstResult.checks?.contentDigest === "invalid"
+        ? null
+        : options.request.headers.get("content-digest");
+
+    const result = await verifyLocally({
+      bundle: snapshot.bundle,
+      snapshotFresh: snapshot.fresh,
+      replayStore: {
+        async consume() {
+          return true;
+        },
+      },
+      agentKitVerifier: this.options.agentKitVerifier,
+      passportVerifiers: this.options.passportVerifiers,
+      payload: {
+        url,
+        method: options.request.method,
+        headers: collectVerificationHeaders(options.request.headers),
+        bodyPresent: options.request.body !== null,
+        bodyDigest: digestHeader,
+        action: options.action ?? null,
+        tool: options.tool ?? null,
+        expectedTag: options.expectedTag ?? null,
+        userToken,
+      },
+    });
+
+    const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY";
+    const wouldBlock = !result.allowed;
+    const normalized: AgentBouncerVerificationResult = {
+      ...result,
+      allowed: monitorOnly ? true : result.allowed,
+      reason: monitorOnly ? null : result.reason,
+      request: result.request ?? {
+        method: options.request.method,
+        path: new URL(url).pathname,
+        action: options.action ?? null,
+        tool: options.tool ?? null,
+        expectedTag: options.expectedTag ?? null,
+        tag: null,
+      },
+      policy: {
+        ...result.policy,
+        mode: snapshot.bundle.project.policyMode,
+        wouldBlockReason: wouldBlock ? (result.reason ?? "access_denied") : null,
+      },
+      checks: {
+        ...result.checks,
+        policy:
+          monitorOnly && wouldBlock
+            ? "monitor_only"
+            : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
+      },
+    };
+
+    if (monitorOnly) {
+      delete normalized.hint;
+    }
+
+    return this.record(normalized);
+  }
+
+  private record(result: AgentBouncerVerificationResult) {
+    this.telemetry?.record(result);
+    return result;
+  }
+
+  async require(options: VerifyRequestOptions) {
+    const result = await this.verify(options);
+
+    if (!result.allowed) {
+      throw new AgentBouncerDeniedError(result);
+    }
+
+    return result;
+  }
+
+  async reportFeedback(options: ReportAgentFeedbackOptions): Promise<ReportAgentFeedbackResult> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const v = options.verification;
+    const primaryPassport = v?.passports?.find((p) => p.status === "verified") ?? v?.passports?.[0] ?? null;
+
+    const payload = {
+      decisionId: options.decisionId ?? v?.decisionId ?? null,
+      providerId: options.providerId ?? v?.provider?.id ?? null,
+      providerSlug: options.providerSlug ?? v?.provider?.slug ?? v?.agent?.providerSlug ?? null,
+      userId: options.userId ?? v?.oauth?.sub ?? primaryPassport?.humanId ?? null,
+      signal: options.signal ?? null,
+      rating: options.rating ?? null,
+      action: options.action ?? v?.request?.action ?? null,
+      tool: options.tool ?? v?.request?.tool ?? null,
+      reason: options.reason ?? null,
+      passport: primaryPassport
+        ? {
+            scheme: primaryPassport.scheme,
+            status: primaryPassport.status,
+            issuer: primaryPassport.issuer,
+            subject: primaryPassport.subject,
+            humanId: primaryPassport.humanId ?? null,
+          }
+        : null,
+      metadata: options.metadata ?? undefined,
+    };
+
+    const response = await this.fetchImpl(`${this.controlPlane}/api/v1/feedback`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        authorization: `Bearer ${this.options.apiKey.trim()}`,
+        "user-agent": `@agentbouncer/sdk/${SDK_VERSION}`,
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    const body = (await response.json().catch(() => null)) as
+      | (ReportAgentFeedbackResult & { error?: string })
+      | null;
+
+    if (!response.ok || !body?.ok) {
+      throw new Error(body?.error ?? `feedback_failed:${response.status}`);
+    }
+
+    return body;
+  }
+
+  async close() {
+    if (this.closed) {
+      return;
+    }
+
+    this.closed = true;
+    await this.bundleManager.close();
+
+    if (!this.telemetry) {
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      await Promise.race([
+        this.telemetry.close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 2000);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
   }
-  
-  export function createAgentBouncer(
-    options: AgentBouncerClientOptions
-  ) {
-    return new AgentBouncer(options);
-  }
+}
+
+export function createAgentBouncer(options: AgentBouncerClientOptions) {
+  return AgentBouncer.create(options);
+}

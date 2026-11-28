@@ -1,0 +1,280 @@
+//SDK/src/bundle-manager.ts
+import { compactVerify, decodeProtectedHeader, importJWK } from "jose";
+
+import { BundleSchema, PublicJwkSchema } from "./contracts.js";
+import type { PolicyBundle } from "./contracts.js";
+import type { PolicySnapshotStore } from "./snapshot-store.js";
+import { readLimitedJson } from "./read-limited-json.js";
+
+export type PolicyBundleManagerOptions = {
+  apiKey: string;
+  projectId: string;
+  bundleIssuer: string;
+  bundleUrl: string;
+  trustedBundlePublicKeys: Record<string, Record<string, unknown>>;
+  snapshotStore: PolicySnapshotStore;
+  bootstrapSignedBundle?: string;
+  syncIntervalMs: number;
+  maxOfflineMs: number;
+  fetch: typeof globalThis.fetch;
+  onSyncError?: (error: unknown) => void;
+};
+
+export class PolicyBundleManager {
+  private bundle: PolicyBundle | null = null;
+  private signedBundle: string | null = null;
+  private etag: string | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private refreshPromise: Promise<void> | null = null;
+  private closed = false;
+  private readonly abort = new AbortController();
+
+  constructor(private readonly options: PolicyBundleManagerOptions) {
+    if (
+      !Number.isFinite(options.syncIntervalMs) ||
+      options.syncIntervalMs < 1000 ||
+      !Number.isFinite(options.maxOfflineMs) ||
+      options.maxOfflineMs <= 0
+    ) {
+      throw new Error("invalid_bundle_manager_options");
+    }
+  }
+
+  private report(error: unknown) {
+    try {
+      this.options.onSyncError?.(error);
+    } catch {}
+  }
+
+  private async validate(signed: string): Promise<PolicyBundle> {
+    if (Buffer.byteLength(signed, "utf8") > 8 * 1024 * 1024) {
+      throw new Error("snapshot_too_large");
+    }
+
+    const header = decodeProtectedHeader(signed);
+
+    if (
+      header.alg !== "EdDSA" ||
+      header.typ !== "agentbouncer-policy-bundle+jws" ||
+      typeof header.kid !== "string" ||
+      !Object.hasOwn(this.options.trustedBundlePublicKeys, header.kid)
+    ) {
+      throw new Error("untrusted_bundle_signing_key");
+    }
+
+    const jwk = PublicJwkSchema.parse(this.options.trustedBundlePublicKeys[header.kid]);
+
+    if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519") {
+      throw new Error("invalid_bundle_public_key");
+    }
+
+    const key = await importJWK(jwk, "EdDSA");
+    const verified = await compactVerify(signed, key, {
+      algorithms: ["EdDSA"],
+    });
+
+    const bundle = BundleSchema.parse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(verified.payload))
+    );
+
+    if (bundle.issuer !== this.options.bundleIssuer || bundle.projectId !== this.options.projectId) {
+      throw new Error("bundle_context_mismatch");
+    }
+
+    if (Date.parse(bundle.generatedAt) > Date.now() + 30_000) {
+      throw new Error("bundle_generated_in_future");
+    }
+
+    if (this.bundle) {
+      const previous = BigInt(this.bundle.bundleSequence);
+      const incoming = BigInt(bundle.bundleSequence);
+
+      if (incoming < previous) {
+        throw new Error("bundle_rollback_detected");
+      }
+
+      if (incoming === previous && signed !== this.signedBundle) {
+        throw new Error("bundle_sequence_conflict");
+      }
+    }
+
+    return bundle;
+  }
+
+  private assertUsable(bundle: PolicyBundle) {
+    const limit = Math.min(
+      Date.parse(bundle.offlineUntil),
+      Date.parse(bundle.generatedAt) + this.options.maxOfflineMs
+    );
+
+    if (Date.now() >= limit) {
+      throw new Error("bundle_offline_limit_exceeded");
+    }
+  }
+
+  private install(bundle: PolicyBundle, signed: string, etag: string | null) {
+    this.bundle = bundle;
+    this.signedBundle = signed;
+    this.etag = etag;
+  }
+
+  async start() {
+    if (this.closed) {
+      throw new Error("bundle_manager_closed");
+    }
+
+    if (this.timer) {
+      return;
+    }
+
+    const cached = await this.options.snapshotStore.load();
+
+    if (cached !== null) {
+      const bundle = await this.validate(cached);
+
+      this.install(bundle, cached, null);
+    }
+
+    if (this.options.bootstrapSignedBundle) {
+      const signed = this.options.bootstrapSignedBundle;
+      const bundle = await this.validate(signed);
+
+      this.assertUsable(bundle);
+
+      await this.options.snapshotStore.save(signed);
+
+      this.install(bundle, signed, null);
+    }
+
+    let usable = false;
+
+    if (this.bundle) {
+      try {
+        this.assertUsable(this.bundle);
+        usable = true;
+      } catch {
+        usable = false;
+      }
+    }
+
+    if (usable) {
+      void this.refresh().catch((error) => {
+        this.report(error);
+      });
+    } else {
+      await this.refresh();
+    }
+
+    this.getSnapshot();
+
+    this.timer = setInterval(
+      () => {
+        void this.refresh().catch((error) => {
+          this.report(error);
+        });
+      },
+      this.options.syncIntervalMs * (0.9 + Math.random() * 0.2)
+    );
+
+    this.timer.unref?.();
+  }
+
+  refresh(): Promise<void> {
+    if (this.closed) {
+      return Promise.reject(new Error("bundle_manager_closed"));
+    }
+
+    if (this.refreshPromise) {
+      return this.refreshPromise;
+    }
+
+    this.refreshPromise = this.performRefresh().finally(() => {
+      this.refreshPromise = null;
+    });
+
+    return this.refreshPromise;
+  }
+
+  private async performRefresh() {
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      authorization: `Bearer ${this.options.apiKey}`,
+    };
+
+    if (this.etag) {
+      headers["if-none-match"] = this.etag;
+    }
+
+    const response = await this.options.fetch(this.options.bundleUrl, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(5000)]),
+    });
+
+    if (response.status === 304) {
+      this.getSnapshot();
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(`bundle_download_failed:${response.status}`);
+    }
+
+    const body = await readLimitedJson(response, 8 * 1024 * 1024);
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      !("signedBundle" in body) ||
+      typeof body.signedBundle !== "string"
+    ) {
+      throw new Error("invalid_bundle_response");
+    }
+
+    const signed = body.signedBundle;
+    const bundle = await this.validate(signed);
+
+    this.assertUsable(bundle);
+
+    if (this.closed) {
+      return;
+    }
+
+    await this.options.snapshotStore.save(signed);
+
+    if (this.closed) {
+      return;
+    }
+
+    this.install(bundle, signed, response.headers.get("etag"));
+  }
+
+  getSnapshot() {
+    if (this.closed || !this.bundle) {
+      throw new Error("policy_bundle_not_loaded");
+    }
+
+    this.assertUsable(this.bundle);
+
+    return {
+      bundle: this.bundle,
+      fresh: Date.now() < Date.parse(this.bundle.refreshAfter),
+    };
+  }
+
+  async close() {
+    this.closed = true;
+
+    this.abort.abort();
+
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+
+    await this.refreshPromise?.catch(() => {});
+  }
+}

@@ -1,0 +1,307 @@
+// SDK/src/local-verifier.ts
+import { randomUUID } from "node:crypto";
+import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
+import type { HttpSignatureResult } from "./http-signature.js";
+import { verifyHttpSignature } from "./http-signature.js";
+import { verifyLocalOAuthToken } from "./local-oauth.js";
+import { resolveRequestPassports } from "./passports.js";
+import { evaluatePolicy } from "./policy.js";
+import type { AgentBouncerReplayStore } from "./replay-store.js";
+import type {
+  AgentBouncerVerificationResult,
+  AgentKitVerifier,
+  CustomPassportVerifier,
+  VerifyPayloadOptions,
+} from "./types.js";
+
+type SignatureResult =
+  | HttpSignatureResult
+  | {
+      status: "unavailable";
+      reason: string;
+    };
+
+export async function verifyLocally(params: {
+  bundle: AgentBouncerPolicyBundle;
+  agentKitVerifier?: AgentKitVerifier;
+  snapshotFresh: boolean;
+  passportVerifiers?: CustomPassportVerifier[];
+  payload: VerifyPayloadOptions;
+  replayStore: AgentBouncerReplayStore;
+}): Promise<AgentBouncerVerificationResult> {
+  const { bundle, payload, snapshotFresh, replayStore } = params;
+
+  let signature: SignatureResult;
+
+  try {
+    signature = await verifyHttpSignature({
+      bundle,
+      payload,
+      replayStore,
+    });
+  } catch {
+    signature = {
+      status: "unavailable",
+      reason: "signature_verification_unavailable",
+    };
+  }
+
+  const oauth = await verifyLocalOAuthToken(bundle, payload.userToken ?? null);
+
+  const provider = signature.status === "valid" ? signature.provider : null;
+  const projectKey = signature.status === "valid" ? signature.projectKey : null;
+
+  const resolvedSignerJwk =
+    signature.status === "valid"
+      ? projectKey
+        ? (projectKey.publicJwk as Record<string, unknown>)
+        : ((provider?.keys.find((key) => key.kid === signature.keyid)?.jwk as Record<string, unknown> | undefined) ??
+          null)
+      : null;
+
+  const headers = new Headers(payload.headers);
+  const passports = await resolveRequestPassports({
+    bundle,
+    provider,
+    signatureAgent: signature.status === "valid" ? signature.signatureAgent : null,
+    signerJwk: resolvedSignerJwk,
+    oauth,
+    headers,
+    url: payload.url,
+    method: payload.method ?? "GET",
+    agentKitVerifier: params.agentKitVerifier,
+    passportVerifiers: params.passportVerifiers,
+  });
+
+  const invalidRuntimePassport = passports.find((item) => item.status === "invalid");
+  const verifiedPassports = passports.filter((item) => item.status === "verified");
+  const verifiedPassportSchemes = verifiedPassports.map((item) => item.scheme);
+
+  const TIER_2_RUNTIME_SCHEMES = new Set([
+    "org_verified",
+    "human_verified",
+    "world_agentkit",
+    "a2a_signed_card",
+    "agentbouncer_passport",
+    "enterprise_oidc",
+    "spiffe",
+    "mtls_client_cert",
+    "skyfire_kya",
+  ]);
+
+  const STANDALONE_IDENTITY_SCHEMES = new Set([
+    "agentbouncer_passport",
+    "world_agentkit",
+    "spiffe",
+    "mtls_client_cert",
+    "enterprise_oidc",
+    "skyfire_kya",
+  ]);
+
+  const canUpgradeSignedProvider = (passport: (typeof verifiedPassports)[number]) => {
+    if (!TIER_2_RUNTIME_SCHEMES.has(passport.scheme)) {
+      return false;
+    }
+
+    if (passport.source === "bundle" || passport.source === "oauth") {
+      return true;
+    }
+
+    if (passport.scheme === "mtls_client_cert" || passport.scheme === "spiffe") {
+      return true;
+    }
+
+    return passport.claims?.popBound === true;
+  };
+
+  const hasTier2Passport = provider
+    ? verifiedPassports.some(canUpgradeSignedProvider)
+    : verifiedPassports.some((passport) => TIER_2_RUNTIME_SCHEMES.has(passport.scheme));
+
+  const standalonePassport =
+    verifiedPassports.find(
+      (passport) =>
+        STANDALONE_IDENTITY_SCHEMES.has(passport.scheme) &&
+        (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false),
+    ) ?? null;
+
+  const maxPassportScore = verifiedPassports.reduce((max, passport) => Math.max(max, passport.score ?? 75), 0);
+
+  const effectiveTier = provider
+    ? provider.tier === "TIER_3" && hasTier2Passport
+      ? ("TIER_2" as const)
+      : provider.tier
+    : hasTier2Passport
+      ? ("TIER_2" as const)
+      : ("TIER_3" as const);
+
+  const effectiveTrustScore = provider
+    ? Math.max(provider.trustScore, hasTier2Passport ? Math.max(75, maxPassportScore) : 0)
+    : maxPassportScore;
+
+  const effectiveSignatureStatus =
+    signature.status === "absent" && standalonePassport !== null ? ("valid" as const) : signature.status;
+
+  const effectiveSignatureProvider = provider
+    ? {
+        id: provider.id,
+        tier: effectiveTier,
+        status: provider.status,
+        trustScore: effectiveTrustScore,
+        abuseScore: provider.abuseScore,
+      }
+    : effectiveSignatureStatus === "valid" && !projectKey && standalonePassport
+      ? {
+          id: `passport:${standalonePassport.scheme}:${standalonePassport.subject ?? "verified"}`,
+          tier: effectiveTier,
+          status: "VERIFIED",
+          trustScore: effectiveTrustScore,
+          abuseScore: 0,
+        }
+      : null;
+
+  const decision = invalidRuntimePassport
+    ? {
+        outcome: "deny" as const,
+        reason: `invalid_passport_${invalidRuntimePassport.scheme}`,
+        matchedRuleId: null,
+        requiredScopes: [],
+        requirements: [],
+      }
+    : evaluatePolicy({
+        policy: bundle.project.policyConfig,
+        action: payload.action ?? null,
+        tool: payload.tool ?? null,
+        snapshotFresh,
+        verifiedPassportSchemes,
+        signature: {
+          status: effectiveSignatureStatus,
+          reason: signature.status === "invalid" || signature.status === "unavailable" ? signature.reason : undefined,
+          provider: effectiveSignatureProvider,
+          projectKey: projectKey ? { id: projectKey.id, scopes: projectKey.scopes } : null,
+        },
+        oauth,
+      });
+
+  const allowed = decision.outcome === "allow";
+
+  const matchedRule = decision.matchedRuleId
+    ? bundle.project.policyConfig.rules.find((rule) => rule.id === decision.matchedRuleId)
+    : null;
+
+  const result: AgentBouncerVerificationResult = {
+    decisionId: randomUUID(),
+    passports,
+    verified: effectiveSignatureStatus === "valid" || oauth.authenticated,
+    allowed,
+    reason: allowed ? null : decision.reason,
+    detail: signature.status === "invalid" ? signature.detail : null,
+    decision,
+    snapshot: {
+      bundleId: bundle.bundleId,
+      bundleSequence: bundle.bundleSequence,
+      fresh: snapshotFresh,
+    },
+    checks: {
+      ...(signature.status === "invalid" ? signature.checks : {}),
+      ...(passports.length > 0
+        ? {
+            passport: invalidRuntimePassport
+              ? "invalid"
+              : verifiedPassportSchemes.length > 0
+                ? "verified"
+                : "presented",
+          }
+        : {}),
+      signature:
+        signature.status === "valid"
+          ? "valid"
+          : signature.status === "absent"
+            ? "missing"
+            : signature.status === "unavailable"
+              ? "unknown"
+              : "invalid",
+      oauth: oauth.status,
+      policy: allowed ? "matched" : "blocked",
+    },
+    oauth,
+    agent:
+      signature.status === "valid"
+        ? {
+            type: projectKey ? "PROJECT_KEY" : "PROVIDER",
+            provider: provider?.name ?? null,
+            providerSlug: provider?.slug ?? null,
+            projectKey: projectKey
+              ? {
+                  id: projectKey.id,
+                  name: projectKey.name,
+                  scopes: [...projectKey.scopes],
+                }
+              : null,
+            signatureAgent: signature.signatureAgent,
+            keyid: signature.keyid,
+          }
+        : null,
+    provider: provider
+      ? {
+          id: provider.id,
+          slug: provider.slug,
+          name: provider.name,
+          kind: provider.kind,
+          tier: effectiveTier,
+          status: provider.status,
+          trusted: provider.isTrusted || effectiveTier === "TIER_2",
+          trustScore: effectiveTrustScore,
+          abuseScore: provider.abuseScore,
+          identityConfidence: provider.identityConfidence,
+          securityPosture: provider.securityPosture,
+        }
+      : standalonePassport
+        ? {
+            id: `passport:${standalonePassport.scheme}`,
+            slug: `passport-${standalonePassport.scheme}`,
+            name: standalonePassport.subject ?? standalonePassport.issuer,
+            kind: "EXTERNAL_PASSPORT",
+            tier: effectiveTier,
+            status: "VERIFIED",
+            trusted: effectiveTier === "TIER_1" || effectiveTier === "TIER_2",
+            trustScore: effectiveTrustScore,
+            abuseScore: 0,
+            identityConfidence: effectiveTrustScore,
+            securityPosture: 75,
+          }
+        : null,
+    request: {
+      method: payload.method ?? "GET",
+      path: new URL(payload.url).pathname,
+      action: payload.action ?? null,
+      tool: payload.tool ?? null,
+      expectedTag: payload.expectedTag ?? null,
+      tag: signature.status === "valid" ? signature.tag : null,
+    },
+    policy: {
+      mode: bundle.project.policyMode,
+      wouldBlockReason: allowed ? null : decision.reason,
+      matchedRule: matchedRule
+        ? {
+            id: matchedRule.id,
+            name: matchedRule.name,
+            effect: matchedRule.effect,
+          }
+        : null,
+      defaultEffectApplied: matchedRule == null,
+    },
+    tag: signature.status === "valid" ? signature.tag : null,
+    expectedTag: payload.expectedTag ?? null,
+  };
+
+  if (decision.outcome === "step_up" && decision.requirements.includes("resource_access_token")) {
+    result.hint = {
+      type: "oauth_required",
+      requiredScopes: [...decision.requiredScopes],
+      registeredIssuers: bundle.oauthIssuers.map((issuer) => issuer.issuer),
+    };
+  }
+
+  return result;
+}

@@ -1,0 +1,401 @@
+// SDK/src/mcp.ts
+import type { AgentBouncer } from "./client.js";
+import { getRequiredOAuthScopes, isOAuthRequired, isOAuthScopeDenied } from "./oauth.js";
+import { readLimitedJson } from "./read-limited-json.js";
+import type { AgentBouncerVerificationResult, VerifyRequestOptions } from "./types.js";
+
+export type ExtractedMcpOperation = {
+  jsonRpcId: string | number | null;
+  method: string;
+  action: string;
+  tool: string | null;
+};
+
+export type VerifyMcpRequestOptions = Omit<VerifyRequestOptions, "action" | "tool"> & {
+  resourceMetadataUrl?: string;
+  maxBodyBytes?: number;
+  allowBatch?: boolean;
+};
+
+export type McpGuardResult =
+  | {
+      allowed: true;
+      operations: ExtractedMcpOperation[];
+      verification: AgentBouncerVerificationResult;
+      response: null;
+    }
+  | {
+      allowed: false;
+      operations: ExtractedMcpOperation[];
+      verification: AgentBouncerVerificationResult;
+      response: Response;
+    };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function escapeHeaderParam(value: string): string {
+  return value.replace(/[\r\n"\\]/g, "");
+}
+
+function extractSingleRpcOperation(entry: unknown): ExtractedMcpOperation | null {
+  if (!isRecord(entry) || entry.jsonrpc !== "2.0" || typeof entry.method !== "string" || !entry.method.trim()) {
+    return null;
+  }
+
+  const method = entry.method.trim().slice(0, 120);
+  const rawId = entry.id;
+  const jsonRpcId = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+  const params = isRecord(entry.params) ? entry.params : null;
+
+  let tool: string | null = null;
+
+  if (method === "tools/call" && typeof params?.name === "string" && params.name.trim()) {
+    tool = params.name.trim().slice(0, 120);
+  } else if (method === "prompts/get" && typeof params?.name === "string" && params.name.trim()) {
+    tool = `prompt:${params.name.trim().slice(0, 110)}`;
+  } else if (method === "resources/read" && typeof params?.uri === "string" && params.uri.trim()) {
+    tool = `resource:${params.uri.trim().slice(0, 110)}`;
+  }
+
+  return {
+    jsonRpcId,
+    method,
+    action: method,
+    tool,
+  };
+}
+
+export function buildMcpWwwAuthenticateHeader(params: {
+  verification: AgentBouncerVerificationResult;
+  requestUrl: string;
+  resourceMetadataUrl?: string;
+}): string | null {
+  const { verification, requestUrl, resourceMetadataUrl } = params;
+  const oauthNeeded = isOAuthRequired(verification);
+  const scopeDenied = isOAuthScopeDenied(verification);
+
+  if (!oauthNeeded && !scopeDenied) {
+    return null;
+  }
+
+  const origin = new URL(requestUrl).origin;
+  const metadataUrl = resourceMetadataUrl ?? `${origin}/.well-known/oauth-protected-resource`;
+  const scopes = getRequiredOAuthScopes(verification);
+
+  const parts = [`resource_metadata="${escapeHeaderParam(metadataUrl)}"`];
+
+  if (scopes.length > 0) {
+    parts.push(`scope="${escapeHeaderParam(scopes.join(" "))}"`);
+  }
+
+  if (scopeDenied) {
+    parts.push(`error="insufficient_scope"`);
+  } else if (verification.oauth && verification.oauth.status !== "none" && !verification.oauth.authenticated) {
+    parts.push(`error="invalid_token"`);
+  }
+
+  return `Bearer ${parts.join(", ")}`;
+}
+
+export function createMcpDenialResponse(params: {
+  verification: AgentBouncerVerificationResult;
+  requestUrl: string;
+  resourceMetadataUrl?: string;
+  jsonRpcId?: string | number | null;
+}): Response {
+  const { verification, requestUrl, resourceMetadataUrl, jsonRpcId = null } = params;
+
+  const isRateLimited = verification.reason === "rate_limit_exceeded" || verification.reason === "ip_blocked";
+  const oauthNeeded = !isRateLimited && isOAuthRequired(verification);
+  const scopeDenied = !isRateLimited && isOAuthScopeDenied(verification);
+  
+  const status = isRateLimited ? 429 : oauthNeeded ? 401 : 403;
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    ...(isRateLimited ? { "retry-after": String(verification.retryAfterSeconds ?? 60) } : {}),
+  });
+
+  const wwwAuth = buildMcpWwwAuthenticateHeader({
+    verification,
+    requestUrl,
+    resourceMetadataUrl,
+  });
+
+  if (wwwAuth) {
+    headers.set("www-authenticate", wwwAuth);
+  }
+
+  const body = {
+    jsonrpc: "2.0",
+    id: jsonRpcId,
+    error: {
+        code: isRateLimited ? -32029 : status === 401 ? -32001 : -32003,
+        message: isRateLimited
+          ? "Rate limit exceeded"
+          : status === 401
+            ? "Authentication required"
+            : scopeDenied
+              ? "Insufficient OAuth scope"
+              : "Access denied by AgentBouncer policy",
+      data: {
+        reason: verification.reason ?? "access_denied",
+        decisionId: verification.decisionId ?? null,
+        ...(scopesIfAny(verification)),
+      },
+    },
+  };
+
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function scopesIfAny(verification: AgentBouncerVerificationResult) {
+  const scopes = getRequiredOAuthScopes(verification);
+  return scopes.length > 0 ? { requiredScopes: scopes } : {};
+}
+
+export async function verifyMcpRequest(
+  bouncer: AgentBouncer,
+  options: VerifyMcpRequestOptions,
+): Promise<McpGuardResult> {
+  const { request, resourceMetadataUrl, maxBodyBytes = 1024 * 1024, allowBatch = true, ...rest } = options;
+  const httpMethod = request.method.toUpperCase();
+  const effectiveUrl = options.targetUrl ?? request.url;
+
+  if (httpMethod === "GET" || httpMethod === "DELETE") {
+    const syntheticOp: ExtractedMcpOperation = {
+      jsonRpcId: null,
+      method: httpMethod,
+      action: httpMethod === "GET" ? "mcp/sse" : "mcp/session.delete",
+      tool: null,
+    };
+
+    const verification = await bouncer.verify({
+      ...rest,
+      request,
+      action: syntheticOp.action,
+      tool: null,
+    });
+
+    if (!verification.allowed) {
+      return {
+        allowed: false,
+        operations: [syntheticOp],
+        verification,
+        response: createMcpDenialResponse({
+          verification,
+          requestUrl: effectiveUrl,
+          resourceMetadataUrl,
+        }),
+      };
+    }
+
+    return {
+      allowed: true,
+      operations: [syntheticOp],
+      verification,
+      response: null,
+    };
+  }
+  if (httpMethod !== "POST") {
+    const syntheticResult: AgentBouncerVerificationResult = {
+      verified: false,
+      allowed: false,
+      reason: "method_not_allowed",
+    };
+
+    return {
+      allowed: false,
+      operations: [],
+      verification: syntheticResult,
+      response: new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: `HTTP method ${httpMethod} is not supported on MCP endpoint` },
+        }),
+        {
+          status: 405,
+          headers: {
+            allow: "POST, GET, DELETE",
+            "content-type": "application/json; charset=utf-8",
+          },
+        },
+      ),
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = await readLimitedJson(request.clone(), maxBodyBytes);
+  } catch (error) {
+    const tooLarge = error instanceof Error && error.message === "body_too_large";
+    const syntheticResult: AgentBouncerVerificationResult = {
+      verified: false,
+      allowed: false,
+      reason: tooLarge ? "request_body_too_large" : "invalid_mcp_jsonrpc_body",
+    };
+
+    return {
+      allowed: false,
+      operations: [],
+      verification: syntheticResult,
+      response: new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32700,
+            message: tooLarge ? "Request payload too large" : "Parse error: invalid JSON-RPC payload",
+          },
+        }),
+        {
+          status: tooLarge ? 413 : 400,
+          headers: { "content-type": "application/json; charset=utf-8" },
+        },
+      ),
+    };
+  }
+
+  const entries = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
+
+  if ((Array.isArray(parsedJson) && (!allowBatch || entries.length === 0 || entries.length > 50))) {
+    const syntheticResult: AgentBouncerVerificationResult = {
+      verified: false,
+      allowed: false,
+      reason: !allowBatch ? "mcp_batch_not_allowed" : "invalid_mcp_batch_size",
+    };
+
+    return {
+      allowed: false,
+      operations: [],
+      verification: syntheticResult,
+      response: new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid JSON-RPC batch request" },
+        }),
+        { status: 400, headers: { "content-type": "application/json; charset=utf-8" } },
+      ),
+    };
+  }
+
+  const operations: ExtractedMcpOperation[] = [];
+  for (const entry of entries) {
+    const extracted = extractSingleRpcOperation(entry);
+    if (!extracted) {
+      if (isRecord(entry) && entry.jsonrpc === "2.0" && ("result" in entry || "error" in entry)) {
+        operations.push({
+          jsonRpcId: typeof entry.id === "string" || typeof entry.id === "number" ? entry.id : null,
+          method: "mcp/client_response",
+          action: "mcp/client_response",
+          tool: null,
+        });
+        continue;
+      }
+
+      const syntheticResult: AgentBouncerVerificationResult = {
+        verified: false,
+        allowed: false,
+        reason: "invalid_mcp_jsonrpc_message",
+      };
+
+      return {
+        allowed: false,
+        operations: [],
+        verification: syntheticResult,
+        response: new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request: expected JSON-RPC 2.0 message" },
+          }),
+          { status: 400, headers: { "content-type": "application/json; charset=utf-8" } },
+        ),
+      };
+    }
+
+    operations.push(extracted);
+  }
+
+  const firstOp = operations[0]!;
+  let lastVerification = await bouncer.verify({
+    ...rest,
+    request,
+    action: firstOp.action,
+    tool: firstOp.tool,
+  });
+
+  if (!lastVerification.allowed) {
+    return {
+      allowed: false,
+      operations,
+      verification: lastVerification,
+      response: createMcpDenialResponse({
+        verification: lastVerification,
+        requestUrl: effectiveUrl,
+        resourceMetadataUrl,
+        jsonRpcId: firstOp.jsonRpcId,
+      }),
+    };
+  }
+
+  if (operations.length > 1) {
+    for (let i = 1; i < operations.length; i += 1) {
+      const op = operations[i]!;
+      const opCheck = await bouncer.verifyBatchOperationInternal({
+        ...rest,
+        request,
+        action: op.action,
+        tool: op.tool,
+        alreadyVerifiedFirstResult: lastVerification,
+      });
+
+      if (!opCheck.allowed) {
+        return {
+          allowed: false,
+          operations,
+          verification: opCheck,
+          response: createMcpDenialResponse({
+            verification: opCheck,
+            requestUrl: effectiveUrl,
+            resourceMetadataUrl,
+            jsonRpcId: op.jsonRpcId,
+          }),
+        };
+      }
+
+      lastVerification = opCheck;
+    }
+  }
+
+  return {
+    allowed: true,
+    operations,
+    verification: lastVerification,
+    response: null,
+  };
+}
+
+export function withMcpProtection(
+  bouncer: AgentBouncer,
+  handler: (
+    request: Request,
+    context: { verification: AgentBouncerVerificationResult; operations: ExtractedMcpOperation[] },
+  ) => Promise<Response> | Response,
+  options?: Omit<VerifyMcpRequestOptions, "request">,
+) {
+  return async (request: Request): Promise<Response> => {
+    const guard = await verifyMcpRequest(bouncer, { ...options, request });
+    if (!guard.allowed) {
+      return guard.response;
+    }
+    return handler(request, {
+      verification: guard.verification,
+      operations: guard.operations,
+    });
+  };
+}

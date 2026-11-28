@@ -1,3 +1,4 @@
+//SDK/src/headers.ts
 const SENSITIVE_HEADERS = new Set([
     "authorization",
     "cookie",

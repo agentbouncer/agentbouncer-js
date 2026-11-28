@@ -1,15 +1,15 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Official server-side SDK for signing and verifying AgentBouncer AI agent and MCP requests",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./mcp": { "types": "./dist/mcp.d.ts", "import": "./dist/mcp.js" },
+    "./contracts": { "types": "./dist/contracts.d.ts", "import": "./dist/contracts.js" }, 
+    "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" } 
   },
   "files": [
     "dist",
@@ -22,7 +22,8 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "prepublishOnly": "npm run build",
-    "pack:check": "npm pack --dry-run"
+    "pack:check": "npm pack --dry-run",
+    "prepack": "npm run build"
   },
   "keywords": [
     "agentbouncer",
@@ -43,14 +44,17 @@
     "url": "https://github.com/agentbouncer/agentbouncer-js/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "publishConfig": {
     "access": "public"
   },
   "license": "MIT",
   "dependencies": {
-    "web-bot-auth": "^0.1.3"
+    "jose": "^6.0.0",
+    "structured-headers": "2.1.1",
+    "web-bot-auth": "0.2.0",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

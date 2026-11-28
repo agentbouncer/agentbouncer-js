@@ -6,7 +6,7 @@ Official server-side JavaScript/TypeScript SDK for signing and verifying AI agen
 [![License: MIT](https://img.shields.io/badge/License-MIT-neutral.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org)
 
-- **Website & Control Panel:** [agentbouncer.io](https://agentbouncer.io)
+- **Website & Control Plane:** [agentbouncer.io](https://agentbouncer.io)
 - **Python Signer SDK:** [`agentbouncer-signer` on PyPI](https://pypi.org/project/agentbouncer-signer/)
 
 ---
@@ -15,7 +15,7 @@ Official server-side JavaScript/TypeScript SDK for signing and verifying AI agen
 
 `User-Agent` headers and static API keys are not enough when autonomous AI agents call MCP servers, internal APIs, or paid endpoints. **AgentBouncer** provides a cryptographic identity, attestation, and authorization layer built on open standards:
 
-- **In-Process Zero-Latency Verification:** The SDK syncs Ed25519-signed policy & key bundles (`agentbouncer-policy-bundle+jws`) from the Control Panel in the background (with ETag caching, rollback protection, and offline snapshot persistence) and evaluates every request locally in memory.
+- **In-Process Zero-Latency Verification:** The SDK syncs Ed25519-signed policy & key bundles (`agentbouncer-policy-bundle+jws`) from the Control Plane in the background (with ETag caching, rollback protection, and offline snapshot persistence) and evaluates every request locally in memory.
 - **Open Standards First:** Built on **RFC 9421** HTTP Message Signatures (`web-bot-auth`), **RFC 9530** `Content-Digest` body integrity, OAuth 2.1 / OIDC JWTs, and **RFC 8693** (`act`) delegation.
 - **Native MCP Protection (`@agentbouncer/sdk/mcp`):** Parses JSON-RPC 2.0 single and batch requests, extracts `tools/call`, `prompts/get`, and `resources/read` targets, enforces tool-level V2 policies, and returns spec-compliant JSON-RPC errors with HTTP `401 WWW-Authenticate` OAuth step-up challenges.
 - **Agent Passports & Attestations:** Verify portable `Agent-Passport` JWTs (with `cnf.jkt` Proof-of-Possession binding), A2A signed agent cards, World AgentKit human-backed wallets, SPIFFE / mTLS workloads, Enterprise OIDC apps, Skyfire KYA, and `x402` payment proofs.

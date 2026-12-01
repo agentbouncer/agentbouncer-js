@@ -15,7 +15,7 @@ import type {
   VerifyRequestOptions,
 } from "./types.js";
 
-const SDK_VERSION = "1.0.0";
+const SDK_VERSION = "1.0.1";
 
 function extractBearer(value: string | null): string | null {
   if (!value) {
@@ -171,44 +171,45 @@ export class AgentBouncer {
       });
     }
 
-    const record = (result: AgentBouncerVerificationResult) => {
-      const wouldBlock = !result.allowed;
-      const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY";
+const record = (result: AgentBouncerVerificationResult) => {
+  const wouldBlock = !result.allowed;
+  const isDdosBlock = result.reason === "ip_blocked" || result.reason === "rate_limit_exceeded";
+  const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY" && !isDdosBlock;
 
-      const normalized: AgentBouncerVerificationResult = {
-        ...result,
-        allowed: monitorOnly ? true : result.allowed,
-        reason: monitorOnly ? null : result.reason,
-        request: result.request ?? {
-          method: options.request.method,
-          path: new URL(url).pathname,
-          action: options.action ?? null,
-          tool: options.tool ?? null,
-          expectedTag: options.expectedTag ?? null,
-          tag: null,
-        },
-        policy: {
-          ...result.policy,
-          mode: snapshot.bundle.project.policyMode,
-          wouldBlockReason: wouldBlock
-            ? (result.reason ?? result.policy?.wouldBlockReason ?? "access_denied")
-            : null,
-        },
-        checks: {
-          ...result.checks,
-          policy:
-            monitorOnly && wouldBlock
-              ? "monitor_only"
-              : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
-        },
-      };
+  const normalized: AgentBouncerVerificationResult = {
+    ...result,
+    allowed: monitorOnly ? true : result.allowed,
+    reason: monitorOnly ? null : result.reason,
+    request: result.request ?? {
+      method: options.request.method,
+      path: new URL(url).pathname,
+      action: options.action ?? null,
+      tool: options.tool ?? null,
+      expectedTag: options.expectedTag ?? null,
+      tag: null,
+    },
+    policy: {
+      ...result.policy,
+      mode: snapshot.bundle.project.policyMode,
+      wouldBlockReason: wouldBlock
+        ? (result.reason ?? result.policy?.wouldBlockReason ?? "access_denied")
+        : null,
+    },
+    checks: {
+      ...result.checks,
+      policy:
+        monitorOnly && wouldBlock
+          ? "monitor_only"
+          : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
+    },
+  };
 
-      if (monitorOnly) {
-        delete normalized.hint;
-      }
+  if (monitorOnly) {
+    delete normalized.hint;
+  }
 
-      return this.record(normalized);
-    };
+  return this.record(normalized);
+};
 
     const bundleDdos = snapshot.bundle.project.ddos;
     const rlOverride = this.options.rateLimit;

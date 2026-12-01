@@ -34,13 +34,24 @@ export type HttpSignatureResult =
       tag: string;
     };
 
+
+const WELL_KNOWN_DIRECTORY_SUFFIX = "/.well-known/http-message-signatures-directory";
+
 function normalizeSignatureAgent(value: string | null) {
-  if (!value) {
-    return null;
+  if (!value) return null;
+
+  let raw = value.trim();
+  const dictMatch = /^[a-zA-Z0-9_-]+=\s*("[^"]+")(?:\s*;.*)?$/.exec(raw);
+  if (dictMatch?.[1]) {
+    raw = dictMatch[1];
   }
 
   try {
-    return canonicalSignatureAgent(value);
+    const canonical = canonicalSignatureAgent(raw);
+    if (canonical.toLowerCase().endsWith(WELL_KNOWN_DIRECTORY_SUFFIX)) {
+      return canonical.slice(0, -WELL_KNOWN_DIRECTORY_SUFFIX.length) || canonical;
+    }
+    return canonical;
   } catch {
     return null;
   }
@@ -351,7 +362,9 @@ export async function verifyHttpSignature(params: {
   }
 
   const methodHasBody = method === "POST" || method === "PUT" || method === "PATCH";
-  const requiresComputedBodyDigest = methodHasBody || payload.bodyPresent === true || headers.has("content-digest");
+  const requiresComputedBodyDigest = projectKey
+    ? methodHasBody || payload.bodyPresent === true || headers.has("content-digest") || covered.includes("content-digest")
+    : headers.has("content-digest") || covered.includes("content-digest");
 
   if (requiresComputedBodyDigest && !payload.bodyDigest) {
     return failure("body_digest_required", "A digest computed from the actual request body is required.", {
@@ -364,15 +377,21 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  const requiredComponents = [
-    "@method",
-    "@authority",
-    "@path",
-    "@query",
-    "signature-agent",
-    ...(headers.has("content-type") ? ["content-type"] : []),
-    ...(requiresComputedBodyDigest ? ["content-digest"] : []),
-  ];
+  const requiredComponents = projectKey
+    ? [
+        "@method",
+        "@authority",
+        "@path",
+        "@query",
+        "signature-agent",
+        ...(headers.has("content-type") ? ["content-type"] : []),
+        ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+      ]
+    : [
+        "@authority",
+        "signature-agent",
+        ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+      ];
 
   const missingComponents = requiredComponents.filter((component) => !covered.includes(component));
 

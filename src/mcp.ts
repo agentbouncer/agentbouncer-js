@@ -106,12 +106,29 @@ export function createMcpDenialResponse(params: {
   jsonRpcId?: string | number | null;
 }): Response {
   const { verification, requestUrl, resourceMetadataUrl, jsonRpcId = null } = params;
+  if (verification.reason === "policy_snapshot_unavailable") {
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: -32053,
+          message: "AgentBouncer policy unavailable",
+          data: { reason: verification.reason },
+        },
+      },
+      {
+        status: 503,
+        headers: { "cache-control": "no-store", "retry-after": "5" },
+      },
+    );
+  }
 
   const isRateLimited = verification.reason === "rate_limit_exceeded" || verification.reason === "ip_blocked";
   const oauthNeeded = !isRateLimited && isOAuthRequired(verification);
   const scopeDenied = !isRateLimited && isOAuthScopeDenied(verification);
   
-  const status = isRateLimited ? 429 : oauthNeeded ? 401 : 403;
+  const status = isRateLimited ? 429 : scopeDenied ? 403 : oauthNeeded ? 401 : 403;
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",

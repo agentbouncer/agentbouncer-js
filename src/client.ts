@@ -3,6 +3,7 @@ import { AgentBouncerDeniedError } from "./errors.js";
 import { collectVerificationHeaders } from "./headers.js";
 import { verifyRequestContentDigest } from "./digest.js";
 import { PolicyBundleManager } from "./bundle-manager.js";
+import { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
 import { MemoryReplayStore } from "./replay-store.js";
 import { extractClientIp, MemoryRateLimitStore, type AgentBouncerRateLimitStore } from "./rate-limit.js";
 import { TelemetryBuffer } from "./telemetry.js";
@@ -15,7 +16,7 @@ import type {
   VerifyRequestOptions,
 } from "./types.js";
 
-const SDK_VERSION = "1.0.1";
+const SDK_VERSION = "1.0.2";
 
 function extractBearer(value: string | null): string | null {
   if (!value) {
@@ -84,7 +85,8 @@ export class AgentBouncer {
       bundleIssuer: options.bundleIssuer ?? controlPlane,
       bundleUrl: `${controlPlane}/api/v1/policy-bundle`,
       trustedBundlePublicKeys: options.trustedBundlePublicKeys,
-      snapshotStore: options.snapshotStore,
+      snapshotStore: options.snapshotStore ?? new MemoryPolicySnapshotStore(),
+      syncMode: options.syncMode ?? "background",
       bootstrapSignedBundle: options.bootstrapSignedBundle,
       syncIntervalMs: options.syncIntervalMs ?? 30_000,
       maxOfflineMs: options.maxOfflineMs ?? 24 * 60 * 60 * 1000,
@@ -139,7 +141,9 @@ export class AgentBouncer {
         if (exp <= now) this.localBlockedIps.delete(k);
       }
     }
-
+    if (this.options.syncMode === "request") {
+      return;
+    }
     void this.fetchImpl(`${this.controlPlane}/api/v1/ddos/report-block`, {
       method: "POST",
       headers: {
@@ -157,7 +161,7 @@ export class AgentBouncer {
     }
 
     const url = targetUrl(options.request, options.targetUrl, this.options.publicOrigin);
-
+    await this.bundleManager.refreshForRequest();
     let snapshot;
 
     try {

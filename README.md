@@ -1,6 +1,6 @@
 # @agentbouncer/sdk
 
-Official server-side JavaScript/TypeScript SDK for signing and verifying AI agent and **Model Context Protocol (MCP)** requests with **zero per-request network latency**.
+Official server-side JavaScript/TypeScript SDK for signing and verifying AI agent and **Model Context Protocol (MCP)** requests with almost **zero per-request network latency**.
 
 [![npm version](https://img.shields.io/npm/v/@agentbouncer/sdk.svg)](https://www.npmjs.com/package/@agentbouncer/sdk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-neutral.svg)](./LICENSE)
@@ -67,6 +67,14 @@ export const POST = withMcpProtection(bouncer, async (request, { verification, o
 ```
 
 When a rule requires user authorization or additional scopes, `withMcpProtection` automatically responds with `401` or `403`, a structured JSON-RPC error, and a `WWW-Authenticate: Bearer resource_metadata="...", scope="..."` header so MCP clients can perform OAuth step-up seamlessly.
+
+### Next.js on Vercel
+
+Use the same `@agentbouncer/sdk` package with your existing Next.js App Router MCP route. Set the route runtime to `nodejs` and initialize the SDK on first use, reusing the client within each instance. Set `syncMode: "request"` and omit `snapshotStore`.
+
+The SDK still downloads and verifies the signed policy bundle (JWS); it keeps the bundle in memory instead of writing a `.jws` file. No separate server or writable policy directory is required.
+
+For the full setup, see the **Vercel** guide in the AgentBouncer documentation.
 
 ---
 

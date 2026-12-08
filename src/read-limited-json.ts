@@ -24,7 +24,7 @@ export async function readLimitedJson(
         total += result.value.byteLength;
   
         if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
+          void reader.cancel().catch(() => {});
           throw new Error("body_too_large");
         }
   

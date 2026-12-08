@@ -13,6 +13,7 @@ export type PolicyBundleManagerOptions = {
   bundleUrl: string;
   trustedBundlePublicKeys: Record<string, Record<string, unknown>>;
   snapshotStore: PolicySnapshotStore;
+  syncMode: "background" | "request";
   bootstrapSignedBundle?: string;
   syncIntervalMs: number;
   maxOfflineMs: number;
@@ -26,6 +27,7 @@ export class PolicyBundleManager {
   private etag: string | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private refreshPromise: Promise<void> | null = null;
+  private nextRefreshAt = 0;
   private closed = false;
   private readonly abort = new AbortController();
 
@@ -157,15 +159,19 @@ export class PolicyBundleManager {
       }
     }
 
-    if (usable) {
+    if (!usable) {
+      await this.refresh();
+    } else if (this.options.syncMode === "background") {
       void this.refresh().catch((error) => {
         this.report(error);
       });
-    } else {
-      await this.refresh();
     }
-
+    
     this.getSnapshot();
+    
+    if (this.options.syncMode === "request") {
+      return;
+    }
 
     this.timer = setInterval(
       () => {
@@ -183,16 +189,48 @@ export class PolicyBundleManager {
     if (this.closed) {
       return Promise.reject(new Error("bundle_manager_closed"));
     }
-
+  
     if (this.refreshPromise) {
       return this.refreshPromise;
     }
-
-    this.refreshPromise = this.performRefresh().finally(() => {
-      this.refreshPromise = null;
-    });
-
+  
+    this.refreshPromise = this.performRefresh()
+      .then(
+        () => {
+          const interval = this.options.syncIntervalMs * (0.9 + Math.random() * 0.2);
+          this.nextRefreshAt = Date.now() + interval;
+        },
+        (error: unknown) => {
+          this.nextRefreshAt = Date.now() + Math.min(this.options.syncIntervalMs, 5_000);
+          throw error;
+        },
+      )
+      .finally(() => {
+        this.refreshPromise = null;
+      });
+  
     return this.refreshPromise;
+  }
+  
+  async refreshForRequest(): Promise<void> {
+    if (this.options.syncMode !== "request") {
+      return;
+    }
+  
+    if (this.refreshPromise) {
+      await this.refreshPromise.catch(() => {});
+      return;
+    }
+  
+    if (Date.now() < this.nextRefreshAt) {
+      return;
+    }
+  
+    try {
+      await this.refresh();
+    } catch (error) {
+      this.report(error);
+    }
   }
 
   private async performRefresh() {

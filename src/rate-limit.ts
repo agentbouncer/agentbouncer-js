@@ -111,17 +111,15 @@ export function extractClientIp(
     return null;
   }
 
-  const cfIp = normalizeValidIp(headers.get("cf-connecting-ip"));
-  if (cfIp) return cfIp;
+  const forwarded = headers.get("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded.split(",");
+    const fromRight = normalizeValidIp(parts[parts.length - 1]);
+    if (fromRight) return fromRight;
+  }
 
   const realIp = normalizeValidIp(headers.get("x-real-ip"));
   if (realIp) return realIp;
-
-  const forwarded = headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = normalizeValidIp(forwarded.split(",")[0]);
-    if (first) return first;
-  }
 
   return null;
 }

@@ -1,6 +1,6 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Official server-side SDK for signing and verifying AgentBouncer AI agent and MCP requests",
   "type": "module",
   "main": "./dist/index.js",

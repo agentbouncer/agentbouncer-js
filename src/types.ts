@@ -108,7 +108,8 @@ export type AgentBouncerClientOptions = {
   agentKitVerifier?: AgentKitVerifier;
   passportVerifiers?: CustomPassportVerifier[];
   trustedBundlePublicKeys: Record<string, Record<string, unknown>>;
-  snapshotStore: PolicySnapshotStore;
+  snapshotStore?: PolicySnapshotStore;
+  syncMode?: "background" | "request";
   bootstrapSignedBundle?: string;
   publicOrigin?: string;
   syncIntervalMs?: number;

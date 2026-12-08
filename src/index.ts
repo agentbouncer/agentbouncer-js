@@ -8,7 +8,7 @@ export type { PolicySnapshotStore } from "./snapshot-store.js";
 export { createContentDigest, verifyContentDigest, verifyRequestContentDigest } from "./digest.js";
 export { isOAuthRequired, isOAuthScopeDenied, getRequiredOAuthScopes } from "./oauth.js";
 export { AgentBouncerError, AgentBouncerDeniedError } from "./errors.js";
-
+export { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
 export type { AccessDecision } from "./policy.js";
 
 export type {

@@ -38,6 +38,7 @@ export type AgentBouncerOAuthHint = {
 
 export type AgentBouncerVerificationResult = {
   decisionId?: string;
+  verifiedAt?: string;
   passports?: AgentPassportEvidence[];
   verified: boolean;
   allowed: boolean;
@@ -49,6 +50,9 @@ export type AgentBouncerVerificationResult = {
     bundleId: string;
     bundleSequence: string;
     fresh: boolean;
+    bundleSha256?: string;
+    bundleKeyId?: string;
+    offlineUntil?: string;
   };
   checks?: AgentBouncerVerificationChecks;
   agent?: {
@@ -83,6 +87,10 @@ export type AgentBouncerVerificationResult = {
     expectedTag?: string | null;
     action?: string | null;
     tool?: string | null;
+    contentDigest?: string | null;
+    contentDigestCovered?: boolean;
+    signatureCreated?: number | null;
+    signatureExpires?: number | null;
   };
   oauth?: AgentBouncerOAuthResult;
   hint?: AgentBouncerOAuthHint;
@@ -98,6 +106,22 @@ export type AgentBouncerVerificationResult = {
   };
   tag?: string | null;
   expectedTag?: string | null;
+  unverifiedSignature?: {
+    signatureAgent: string | null;
+    keyid: string | null;
+    tag: string | null;
+    reason: string;
+  } | null;
+};
+
+export type AgentBouncerPolicyBundleSnapshot = {
+  signedBundle: string;
+  bundleId: string;
+  bundleSequence: string;
+  bundleSha256: string;
+  bundleKeyId: string;
+  offlineUntil: string;
+  fresh: boolean;
 };
 
 export type AgentBouncerClientOptions = {

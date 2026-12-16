@@ -144,6 +144,18 @@ export function createMcpDenialResponse(params: {
   if (wwwAuth) {
     headers.set("www-authenticate", wwwAuth);
   }
+  if (
+    status === 403 &&
+    !isRateLimited &&
+    !scopeDenied &&
+    (verification.decision?.requirements.includes("agent_identity") ||
+      verification.reason === "agent_identity_required" ||
+      verification.reason === "unknown_keyid" ||
+      verification.reason === "signature_agent_mismatch" ||
+      verification.reason === "passport_required")
+  ) {
+    headers.set("accept-signature", 'sig1=("@authority" "signature-agent");tag="web-bot-auth"');
+  }
 
   const body = {
     jsonrpc: "2.0",

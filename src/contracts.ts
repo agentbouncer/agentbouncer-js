@@ -254,7 +254,7 @@ export const BundleSchema = z
     oauthIssuers: z.array(OAuthIssuerSchema).max(100),
     passportIssuers: z.array(PassportIssuerSchema).max(100).default([]),
     projectKeys: z.array(ProjectKeySchema).max(1000),
-    providers: z.array(ProviderSchema).max(10000),
+    providers: z.array(ProviderSchema).max(100_000),
   })
   .superRefine((bundle, ctx) => {
     if (

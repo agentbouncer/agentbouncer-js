@@ -8,7 +8,7 @@ export interface PolicySnapshotStore {
   save(signedBundle: string): Promise<void>;
 }
 
-const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_BYTES = 32 * 1024 * 1024;
 
 export class FilePolicySnapshotStore implements PolicySnapshotStore {
   constructor(private readonly filePath: string) {}

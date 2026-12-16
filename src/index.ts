@@ -28,6 +28,7 @@ export type {
   ReportAgentFeedbackOptions,
   ReportAgentFeedbackResult,
   VerifyRequestOptions,
+  AgentBouncerPolicyBundleSnapshot,
 } from "./types.js";
 
 export type {

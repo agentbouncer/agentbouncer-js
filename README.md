@@ -51,7 +51,7 @@ import { withMcpProtection } from "@agentbouncer/sdk/mcp";
 export const bouncer = await createAgentBouncer({
   projectId: process.env.AGENTBOUNCER_PROJECT_ID!,
   apiKey: process.env.AGENTBOUNCER_API_KEY!,
-  trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_PUBLIC_KEYS!),
+  trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_KEYS!),
   snapshotStore: new FilePolicySnapshotStore("./.cache/agentbouncer-bundle.jws"),
   publicOrigin: "https://mcp.example.com",
   telemetry: true,
@@ -111,6 +111,10 @@ export async function POST(request: Request): Promise<Response> {
   return Response.json({ ok: true, provider: result.provider?.slug ?? null });
 }
 ```
+
+> **Fail-Closed Startup vs. Runtime 503:** `createAgentBouncer()` validates or downloads an initial bundle before resolving. If no valid cached snapshot exists and the Control Plane is unreachable at startup, `createAgentBouncer()` throws immediately (fail-closed). Once running, if a snapshot later expires while offline, `withMcpProtection` returns `HTTP 503` (`policy_snapshot_unavailable`).
+>
+> **Audit & Correlation Receipts:** Every verification result exposes `verifiedAt`, `agent.keyid`, `request.contentDigest`, `request.contentDigestCovered`, and `snapshot.bundleSha256`. Call `bouncer.getPolicyBundleSnapshot()` to read the active signed JWS from memory for server-side audit storage.
 
 ---
 
@@ -178,7 +182,7 @@ import {
 const bouncer = await createAgentBouncer({
   projectId: process.env.AGENTBOUNCER_PROJECT_ID!,
   apiKey: process.env.AGENTBOUNCER_API_KEY!,
-  trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_PUBLIC_KEYS!),
+  trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_KEYS!),
   snapshotStore: new FilePolicySnapshotStore("./.cache/bundle.jws"),
   passportVerifiers: [
     createMtlsHeaderVerifier({ trustedProxyConfirmed: true }),

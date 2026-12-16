@@ -1,6 +1,6 @@
 //SDK/src/bundle-manager.ts
 import { compactVerify, decodeProtectedHeader, importJWK } from "jose";
-
+import { createHash } from "node:crypto";
 import { BundleSchema, PublicJwkSchema } from "./contracts.js";
 import type { PolicyBundle } from "./contracts.js";
 import type { PolicySnapshotStore } from "./snapshot-store.js";
@@ -21,6 +21,32 @@ export type PolicyBundleManagerOptions = {
   onSyncError?: (error: unknown) => void;
 };
 
+function normalizeTrustedBundleKeys(
+  raw: unknown,
+): Record<string, Record<string, unknown>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("invalid_trusted_bundle_public_keys_format: expected a { [kid]: publicJwk } map");
+  }
+
+  const record = raw as Record<string, unknown>;
+
+  if ("kty" in record && typeof record.kty === "string") {
+    const rawKid = record.kid;
+    if (typeof rawKid === "string" && rawKid.trim()) {
+      return { [rawKid.trim()]: record };
+    }
+    throw new Error(
+      "invalid_trusted_bundle_public_keys_format: single JWK passed without 'kid'; expected { [kid]: publicJwk }",
+    );
+  }
+
+  if (Object.keys(record).length === 0) {
+    throw new Error("invalid_trusted_bundle_public_keys_format: trustedBundlePublicKeys map is empty");
+  }
+
+  return raw as Record<string, Record<string, unknown>>;
+}
+
 export class PolicyBundleManager {
   private bundle: PolicyBundle | null = null;
   private signedBundle: string | null = null;
@@ -30,7 +56,9 @@ export class PolicyBundleManager {
   private nextRefreshAt = 0;
   private closed = false;
   private readonly abort = new AbortController();
-
+  private readonly trustedKeys: Record<string, Record<string, unknown>>;
+  private bundleSha256: string | null = null;
+  private bundleKeyId: string | null = null;
   constructor(private readonly options: PolicyBundleManagerOptions) {
     if (
       !Number.isFinite(options.syncIntervalMs) ||
@@ -40,6 +68,7 @@ export class PolicyBundleManager {
     ) {
       throw new Error("invalid_bundle_manager_options");
     }
+    this.trustedKeys = normalizeTrustedBundleKeys(options.trustedBundlePublicKeys);
   }
 
   private report(error: unknown) {
@@ -48,8 +77,8 @@ export class PolicyBundleManager {
     } catch {}
   }
 
-  private async validate(signed: string): Promise<PolicyBundle> {
-    if (Buffer.byteLength(signed, "utf8") > 8 * 1024 * 1024) {
+  private async validate(signed: string): Promise<{ bundle: PolicyBundle; kid: string }> {
+    if (Buffer.byteLength(signed, "utf8") > 32 * 1024 * 1024) {
       throw new Error("snapshot_too_large");
     }
 
@@ -59,12 +88,12 @@ export class PolicyBundleManager {
       header.alg !== "EdDSA" ||
       header.typ !== "agentbouncer-policy-bundle+jws" ||
       typeof header.kid !== "string" ||
-      !Object.hasOwn(this.options.trustedBundlePublicKeys, header.kid)
+      !Object.hasOwn(this.trustedKeys, header.kid)
     ) {
       throw new Error("untrusted_bundle_signing_key");
     }
 
-    const jwk = PublicJwkSchema.parse(this.options.trustedBundlePublicKeys[header.kid]);
+    const jwk = PublicJwkSchema.parse(this.trustedKeys[header.kid]);
 
     if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519") {
       throw new Error("invalid_bundle_public_key");
@@ -100,7 +129,7 @@ export class PolicyBundleManager {
       }
     }
 
-    return bundle;
+    return { bundle, kid: header.kid };
   }
 
   private assertUsable(bundle: PolicyBundle) {
@@ -114,9 +143,11 @@ export class PolicyBundleManager {
     }
   }
 
-  private install(bundle: PolicyBundle, signed: string, etag: string | null) {
+  private install(bundle: PolicyBundle, signed: string, kid: string, etag: string | null) {
     this.bundle = bundle;
     this.signedBundle = signed;
+    this.bundleKeyId = kid;
+    this.bundleSha256 = createHash("sha256").update(signed, "utf8").digest("hex");
     this.etag = etag;
   }
 
@@ -132,20 +163,23 @@ export class PolicyBundleManager {
     const cached = await this.options.snapshotStore.load();
 
     if (cached !== null) {
-      const bundle = await this.validate(cached);
-
-      this.install(bundle, cached, null);
+      try {
+        const { bundle, kid } = await this.validate(cached);
+        this.install(bundle, cached, kid, null);
+      } catch (error) {
+        this.report(error);
+      }
     }
 
     if (this.options.bootstrapSignedBundle) {
       const signed = this.options.bootstrapSignedBundle;
-      const bundle = await this.validate(signed);
+      const { bundle, kid } = await this.validate(signed);
 
       this.assertUsable(bundle);
 
       await this.options.snapshotStore.save(signed);
 
-      this.install(bundle, signed, null);
+      this.install(bundle, signed, kid, null);
     }
 
     let usable = false;
@@ -260,7 +294,7 @@ export class PolicyBundleManager {
       throw new Error(`bundle_download_failed:${response.status}`);
     }
 
-    const body = await readLimitedJson(response, 8 * 1024 * 1024);
+    const body = await readLimitedJson(response, 32 * 1024 * 1024);
 
     if (
       !body ||
@@ -273,7 +307,7 @@ export class PolicyBundleManager {
     }
 
     const signed = body.signedBundle;
-    const bundle = await this.validate(signed);
+    const { bundle, kid } = await this.validate(signed);
 
     this.assertUsable(bundle);
 
@@ -287,18 +321,21 @@ export class PolicyBundleManager {
       return;
     }
 
-    this.install(bundle, signed, response.headers.get("etag"));
+    this.install(bundle, signed, kid, response.headers.get("etag"));
   }
 
   getSnapshot() {
-    if (this.closed || !this.bundle) {
+    if (this.closed || !this.bundle || !this.signedBundle || !this.bundleSha256 || !this.bundleKeyId) {
       throw new Error("policy_bundle_not_loaded");
     }
-
+  
     this.assertUsable(this.bundle);
-
+  
     return {
       bundle: this.bundle,
+      signedBundle: this.signedBundle,
+      bundleSha256: this.bundleSha256,
+      bundleKeyId: this.bundleKeyId,
       fresh: Date.now() < Date.parse(this.bundle.refreshAfter),
     };
   }

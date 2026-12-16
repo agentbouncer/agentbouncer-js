@@ -28,6 +28,7 @@ export async function verifyLocally(params: {
   passportVerifiers?: CustomPassportVerifier[];
   payload: VerifyPayloadOptions;
   replayStore: AgentBouncerReplayStore;
+  snapshotMeta?: { bundleSha256: string; bundleKeyId: string };
 }): Promise<AgentBouncerVerificationResult> {
   const { bundle, payload, snapshotFresh, replayStore } = params;
 
@@ -197,11 +198,28 @@ export async function verifyLocally(params: {
     reason: allowed ? null : decision.reason,
     detail: signature.status === "invalid" ? signature.detail : null,
     decision,
+    verifiedAt: new Date().toISOString(),
     snapshot: {
       bundleId: bundle.bundleId,
       bundleSequence: bundle.bundleSequence,
       fresh: snapshotFresh,
+      ...(params.snapshotMeta
+        ? {
+            bundleSha256: params.snapshotMeta.bundleSha256,
+            bundleKeyId: params.snapshotMeta.bundleKeyId,
+          }
+        : {}),
+      offlineUntil: bundle.offlineUntil,
     },
+    unverifiedSignature:
+      signature.status === "invalid" && (signature.signatureAgent || signature.keyid)
+        ? {
+            signatureAgent: signature.signatureAgent ?? null,
+            keyid: signature.keyid ?? null,
+            tag: signature.tag ?? null,
+            reason: signature.reason,
+          }
+        : null,
     checks: {
       ...(signature.status === "invalid" ? signature.checks : {}),
       ...(passports.length > 0
@@ -271,14 +289,18 @@ export async function verifyLocally(params: {
             securityPosture: 75,
           }
         : null,
-    request: {
-      method: payload.method ?? "GET",
-      path: new URL(payload.url).pathname,
-      action: payload.action ?? null,
-      tool: payload.tool ?? null,
-      expectedTag: payload.expectedTag ?? null,
-      tag: signature.status === "valid" ? signature.tag : null,
-    },
+        request: {
+          method: payload.method ?? "GET",
+          path: new URL(payload.url).pathname,
+          action: payload.action ?? null,
+          tool: payload.tool ?? null,
+          expectedTag: payload.expectedTag ?? null,
+          tag: signature.status === "valid" ? signature.tag : null,
+          contentDigest: signature.status === "valid" ? signature.contentDigest : null,
+          contentDigestCovered: signature.status === "valid" ? signature.contentDigestCovered : false,
+          signatureCreated: signature.status === "valid" ? signature.created : null,
+          signatureExpires: signature.status === "valid" ? signature.expires : null,
+        },
     policy: {
       mode: bundle.project.policyMode,
       wouldBlockReason: allowed ? null : decision.reason,

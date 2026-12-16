@@ -154,6 +154,16 @@ export class TelemetryBuffer {
               detail: truncate(result.detail, 500),
               expectedTag: result.expectedTag ?? null,
               tag: result.tag ?? null,
+              ...(result.unverifiedSignature
+                ? {
+                    unverifiedSignature: {
+                      signatureAgent: truncate(result.unverifiedSignature.signatureAgent, 300),
+                      keyid: truncate(result.unverifiedSignature.keyid, 191),
+                      tag: truncate(result.unverifiedSignature.tag, 80),
+                      reason: truncate(result.unverifiedSignature.reason, 80),
+                    },
+                  }
+                : {}),
               ...(hasPassports
                 ? {
                     passports: result.passports!.slice(0, 10).map((p) => ({

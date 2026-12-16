@@ -14,9 +14,10 @@ import type {
   ReportAgentFeedbackOptions,
   ReportAgentFeedbackResult,
   VerifyRequestOptions,
+  AgentBouncerPolicyBundleSnapshot,
 } from "./types.js";
 
-const SDK_VERSION = "1.0.2";
+const SDK_VERSION = "1.1.0";
 
 function extractBearer(value: string | null): string | null {
   if (!value) {
@@ -123,6 +124,26 @@ export class AgentBouncer {
   async refreshPolicies() {
     await this.bundleManager.refresh();
   }
+
+  /**
+   * Returns the active verified policy bundle JWS and digest metadata for server-side audit receipts.
+   * Note: signedBundle includes project rules and blocked IPs; expose only bundleSha256/bundleId publicly.
+   */
+getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
+  if (this.closed) {
+    throw new Error("agentbouncer_closed");
+  }
+  const snap = this.bundleManager.getSnapshot();
+  return {
+    signedBundle: snap.signedBundle,
+    bundleId: snap.bundle.bundleId,
+    bundleSequence: snap.bundle.bundleSequence,
+    bundleSha256: snap.bundleSha256,
+    bundleKeyId: snap.bundleKeyId,
+    offlineUntil: snap.bundle.offlineUntil,
+    fresh: snap.fresh,
+  };
+}
 
   private reportBlockedIp(ip: string, reason: string, autoBlockMinutes: number) {
     if (autoBlockMinutes <= 0) return;
@@ -325,6 +346,7 @@ const record = (result: AgentBouncerVerificationResult) => {
       replayStore: this.replayStore,
       agentKitVerifier: this.options.agentKitVerifier,
       passportVerifiers: this.options.passportVerifiers,
+      snapshotMeta: { bundleSha256: snapshot.bundleSha256, bundleKeyId: snapshot.bundleKeyId },
       payload: {
         url,
         method: options.request.method,
@@ -396,14 +418,15 @@ const record = (result: AgentBouncerVerificationResult) => {
       });
     }
 
-    const digestHeader =
-      options.alreadyVerifiedFirstResult.checks?.contentDigest === "invalid"
-        ? null
-        : options.request.headers.get("content-digest");
+    const verifiedDigest = options.alreadyVerifiedFirstResult.request?.contentDigest ?? null;
 
     const result = await verifyLocally({
       bundle: snapshot.bundle,
       snapshotFresh: snapshot.fresh,
+      snapshotMeta: {
+        bundleSha256: snapshot.bundleSha256,
+        bundleKeyId: snapshot.bundleKeyId,
+      },
       replayStore: {
         async consume() {
           return true;
@@ -416,7 +439,7 @@ const record = (result: AgentBouncerVerificationResult) => {
         method: options.request.method,
         headers: collectVerificationHeaders(options.request.headers),
         bodyPresent: options.request.body !== null,
-        bodyDigest: digestHeader,
+        bodyDigest: verifiedDigest,
         action: options.action ?? null,
         tool: options.tool ?? null,
         expectedTag: options.expectedTag ?? null,

@@ -64,7 +64,13 @@ export function evaluatePolicy(params: {
     verifiedPassportSchemes = [],
   } = params;
 
-  if (signature.status === "invalid" || signature.status === "unavailable") {
+  const NON_SPOOFING_REASONS = new Set(["unknown_keyid", "unsupported_tag"]);
+  const allowUnverifiedFallback =
+    signature.status === "invalid" &&
+    signature.reason !== undefined &&
+    NON_SPOOFING_REASONS.has(signature.reason);
+
+  if ((signature.status === "invalid" && !allowUnverifiedFallback) || signature.status === "unavailable") {
     return deny(signature.reason ?? "signature_verification_failed");
   }
 
@@ -87,6 +93,7 @@ export function evaluatePolicy(params: {
   }
 
   let challenge: AccessDecision | null = null;
+  let challengeIsWildcardTool = true;
   let blockedByFreshness = false;
   let blockedByReputation = false;
   let blockedByPassport = false;
@@ -164,17 +171,30 @@ export function evaluatePolicy(params: {
     }
 
     if (requirements.length > 0) {
-      challenge ??= {
+      const candidateIsWildcardTool = rule.tools.includes("*");
+      const candidate: AccessDecision = {
         outcome: "step_up",
         reason: requirements.includes("resource_access_token")
           ? oauth.authenticated
             ? "oauth_insufficient_scope"
             : "oauth_token_required"
-          : "agent_identity_required",
+          : (signature.reason ?? "agent_identity_required"),
         matchedRuleId: rule.id,
         requiredScopes: needsOAuth ? [...rule.oauthScopes] : [],
         requirements,
       };
+
+      const shouldTakeCandidate =
+        challenge === null ||
+        (challengeIsWildcardTool && !candidateIsWildcardTool) ||
+        (challengeIsWildcardTool === candidateIsWildcardTool &&
+          !challenge.requirements.includes("resource_access_token") &&
+          candidate.requirements.includes("resource_access_token"));
+
+      if (shouldTakeCandidate) {
+        challenge = candidate;
+        challengeIsWildcardTool = candidateIsWildcardTool;
+      }
       continue;
     }
 

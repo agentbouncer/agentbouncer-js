@@ -24,14 +24,21 @@ export type HttpSignatureResult =
       reason: string;
       detail: string;
       checks: Record<string, string>;
+      signatureAgent?: string | null;
+      keyid?: string | null;
+      tag?: string | null;
     }
-  | {
+    | {
       status: "valid";
       provider: AgentBouncerPolicyBundle["providers"][number] | null;
       projectKey: AgentBouncerPolicyBundle["projectKeys"][number] | null;
       signatureAgent: string;
       keyid: string;
       tag: string;
+      contentDigest: string | null;
+      contentDigestCovered: boolean;
+      created: number;
+      expires: number;
     };
 
 
@@ -47,10 +54,16 @@ function normalizeSignatureAgent(value: string | null) {
   }
 
   try {
-    const canonical = canonicalSignatureAgent(raw);
+    let canonical = canonicalSignatureAgent(raw);
     if (canonical.toLowerCase().endsWith(WELL_KNOWN_DIRECTORY_SUFFIX)) {
-      return canonical.slice(0, -WELL_KNOWN_DIRECTORY_SUFFIX.length) || canonical;
+      canonical = canonical.slice(0, -WELL_KNOWN_DIRECTORY_SUFFIX.length) || canonical;
     }
+
+    const parsed = new URL(canonical);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return null;
+    }
+
     return canonical;
   } catch {
     return null;
@@ -82,7 +95,12 @@ function parseSignatureInput(input: string | null) {
       return invalid;
     }
 
-    const entry = dictionary.values().next().value;
+    const firstPair = dictionary.entries().next().value;
+    if (!firstPair) {
+      return invalid;
+    }
+
+    const [sigLabel, entry] = firstPair;
 
     if (!entry || !isInnerList(entry)) {
       return invalid;
@@ -112,7 +130,16 @@ function parseSignatureInput(input: string | null) {
     const covered: string[] = [];
 
     for (const [name, componentParameters] of components) {
-      if (typeof name !== "string" || componentParameters.size !== 0 || covered.includes(name)) {
+      const isAllowedDictKeyParam =
+        name === "signature-agent" &&
+        componentParameters.size === 1 &&
+        componentParameters.get("key") === sigLabel;
+
+      if (
+        typeof name !== "string" ||
+        (componentParameters.size !== 0 && !isAllowedDictKeyParam) ||
+        covered.includes(name)
+      ) {
         return invalid;
       }
 
@@ -159,6 +186,9 @@ export async function verifyHttpSignature(params: {
     reason,
     detail,
     checks,
+    signatureAgent,
+    keyid,
+    tag,
   });
 
   if (!signature && !signatureInput) {
@@ -268,6 +298,23 @@ export async function verifyHttpSignature(params: {
   }
 
   if (!projectKey && !providerKey) {
+    const mismatchedProjectKey = bundle.projectKeys.find((candidate) => candidate.kid === keyid) ?? null;
+    if (mismatchedProjectKey) {
+      return failure(
+        "signature_agent_mismatch",
+        `Signature-Agent header does not match the configured Signature-Agent for project key "${keyid}".`,
+        {
+          signature: "unknown",
+          signatureAgent: "mismatch",
+          timestamp: "valid",
+          replay: "unknown",
+          provider: "unknown",
+          projectKey: "known",
+          policy: "blocked",
+        },
+      );
+    }
+
     return failure("unknown_keyid", "keyid is not present in the current policy bundle.", {
       signature: "unknown",
       timestamp: "valid",
@@ -451,5 +498,9 @@ export async function verifyHttpSignature(params: {
     signatureAgent,
     keyid,
     tag: tag!,
+    contentDigest: payload.bodyDigest ?? null,
+    contentDigestCovered: covered.includes("content-digest") && Boolean(payload.bodyDigest),
+    created,
+    expires,
   };
 }

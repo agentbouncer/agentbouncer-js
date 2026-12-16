@@ -1,6 +1,6 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Official server-side SDK for signing and verifying AgentBouncer AI agent and MCP requests",
   "type": "module",
   "main": "./dist/index.js",
@@ -51,13 +51,13 @@
   },
   "license": "MIT",
   "dependencies": {
-    "jose": "^6.0.0",
+    "jose": "^6.2.2",
     "structured-headers": "2.1.1",
-    "web-bot-auth": "0.2.0",
+    "web-bot-auth": "0.3.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.0"
   }
 }

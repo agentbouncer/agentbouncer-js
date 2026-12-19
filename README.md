@@ -8,7 +8,7 @@ Official server-side JavaScript/TypeScript SDK for signing and verifying AI agen
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.12-brightgreen.svg)](https://nodejs.org)
 
 - **Website & Control Plane:** [agentbouncer.io](https://agentbouncer.io)
-- **Python Signer SDK:** [`agentbouncer-signer` on PyPI](https://pypi.org/project/agentbouncer-signer/)
+- **Python Signer SDK:** [`agentbouncer-sdk` on PyPI](https://pypi.org/project/agentbouncer-sdk/)
 
 ---
 
@@ -36,7 +36,7 @@ npm install @agentbouncer/sdk
 Need to sign outbound requests from a Python agent or MCP client? Install the companion Python package:
 
 ```bash
-pip install "agentbouncer-signer[httpx]"
+pip install agentbouncer-sdk
 ```
 
 ---
@@ -148,11 +148,11 @@ const signedRequest = await signer.signJson({
 const response = await fetch(signedRequest);
 ```
 
-### Python (`agentbouncer-signer`)
+### Python (`agentbouncer-sdk`)
 
 ```python
 import httpx
-from agentbouncer_signer import create_agent_bouncer_signer
+from agentbouncer_sdk import create_agent_bouncer_signer
 
 signer = create_agent_bouncer_signer(
     private_jwk=PRIVATE_JWK,

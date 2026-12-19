@@ -3,8 +3,9 @@
 Official server-side JavaScript/TypeScript SDK for signing and verifying AI agent and **Model Context Protocol (MCP)** requests with almost **zero per-request network latency**.
 
 [![npm version](https://img.shields.io/npm/v/@agentbouncer/sdk.svg)](https://www.npmjs.com/package/@agentbouncer/sdk)
+[![CI](https://github.com/agentbouncer/agentbouncer-js/actions/workflows/ci.yml/badge.svg)](https://github.com/agentbouncer/agentbouncer-js/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-neutral.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.12-brightgreen.svg)](https://nodejs.org)
 
 - **Website & Control Plane:** [agentbouncer.io](https://agentbouncer.io)
 - **Python Signer SDK:** [`agentbouncer-signer` on PyPI](https://pypi.org/project/agentbouncer-signer/)
@@ -26,7 +27,7 @@ Official server-side JavaScript/TypeScript SDK for signing and verifying AI agen
 
 ## Installation
 
-Requires **Node.js >= 22** (ESM).
+Requires **Node.js >= 22.12** (ESM).
 
 ```bash
 npm install @agentbouncer/sdk
@@ -225,6 +226,21 @@ Flush pending telemetry rollups and stop background bundle polling on process ex
 
 ```ts
 await bouncer.close();
+```
+
+---
+
+## Development & Testing
+
+The repository includes a self-contained test suite covering V2 policy evaluation, Ed25519 JWS policy bundle verification & rollback protection, RFC 9421 / `web-bot-auth` signing & replay detection, RFC 9530 `Content-Digest` streaming checks, OAuth 2.1 / Proof-of-Possession passports, pre-crypto DDoS rate limiting, and MCP JSON-RPC single/batch guards.
+
+```bash
+npm ci
+npm run check          # TypeScript strict typecheck (src + tests)
+npm test               # Run offline test suite (Vitest)
+npm run test:coverage  # Generate V8 coverage report
+npm run build          # Build ESM & .d.ts into ./dist
+npm run pack:check     # Inspect published npm tarball contents
 ```
 
 ## License

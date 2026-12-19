@@ -1,5 +1,4 @@
 //SDK/src/http-signature.ts
-
 import { createHash } from "node:crypto";
 import { isInnerList, parseDictionary } from "structured-headers";
 import { verify } from "web-bot-auth";
@@ -28,7 +27,7 @@ export type HttpSignatureResult =
       keyid?: string | null;
       tag?: string | null;
     }
-    | {
+  | {
       status: "valid";
       provider: AgentBouncerPolicyBundle["providers"][number] | null;
       projectKey: AgentBouncerPolicyBundle["projectKeys"][number] | null;
@@ -40,7 +39,6 @@ export type HttpSignatureResult =
       created: number;
       expires: number;
     };
-
 
 const WELL_KNOWN_DIRECTORY_SUFFIX = "/.well-known/http-message-signatures-directory";
 
@@ -385,7 +383,10 @@ export async function verifyHttpSignature(params: {
 
     const authenticated = await verify(request, {
       resolver: (candidate) => {
-        if (candidate.keyid !== keyid || candidate.algorithm !== importedVerifier.algorithm) {
+        if (
+          candidate.keyid !== keyid ||
+          (candidate.algorithm !== undefined && candidate.algorithm !== importedVerifier.algorithm)
+        ) {
           throw new Error("signature_key_mismatch");
         }
 
@@ -396,7 +397,7 @@ export async function verifyHttpSignature(params: {
     });
 
     authenticatedSignature = authenticated.signature;
-    replayPrincipalId = `jwk:${importedVerifier.keyid}`;
+    replayPrincipalId = `jwk:${importedVerifier.keyid ?? keyid}`;
   } catch {
     return failure("bad_signature", "Signature verification failed.", {
       signature: "invalid",

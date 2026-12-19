@@ -227,7 +227,7 @@ export type ReportAgentFeedbackOptions = {
 
 export type ReportAgentFeedbackResult = {
   ok: boolean;
-  eventId?: string;
+  eventId?: string | null;
   duplicate?: boolean;
   appliedDeltaTrust?: number;
   trustScore?: number | null;

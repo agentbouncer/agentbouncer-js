@@ -17,7 +17,13 @@ import type {
   AgentBouncerPolicyBundleSnapshot,
 } from "./types.js";
 
-const SDK_VERSION = "1.1.0";
+const SDK_VERSION = "1.1.1";
+
+type LocalBlockedIpEntry = {
+  expiresAtMs: number;
+  blockedAtMs: number;
+  bundleSequence: bigint;
+};
 
 function extractBearer(value: string | null): string | null {
   if (!value) {
@@ -52,7 +58,7 @@ export class AgentBouncer {
   private readonly telemetry: TelemetryBuffer | null;
   private readonly replayStore;
   private readonly rateLimitStore: AgentBouncerRateLimitStore;
-  private readonly localBlockedIps = new Map<string, number>();
+  private readonly localBlockedIps = new Map<string, LocalBlockedIpEntry>();
   private readonly controlPlane: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private closed = false;
@@ -129,42 +135,52 @@ export class AgentBouncer {
    * Returns the active verified policy bundle JWS and digest metadata for server-side audit receipts.
    * Note: signedBundle includes project rules and blocked IPs; expose only bundleSha256/bundleId publicly.
    */
-getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
-  if (this.closed) {
-    throw new Error("agentbouncer_closed");
+  getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+    const snap = this.bundleManager.getSnapshot();
+    return {
+      signedBundle: snap.signedBundle,
+      bundleId: snap.bundle.bundleId,
+      bundleSequence: snap.bundle.bundleSequence,
+      bundleSha256: snap.bundleSha256,
+      bundleKeyId: snap.bundleKeyId,
+      offlineUntil: snap.bundle.offlineUntil,
+      fresh: snap.fresh,
+    };
   }
-  const snap = this.bundleManager.getSnapshot();
-  return {
-    signedBundle: snap.signedBundle,
-    bundleId: snap.bundle.bundleId,
-    bundleSequence: snap.bundle.bundleSequence,
-    bundleSha256: snap.bundleSha256,
-    bundleKeyId: snap.bundleKeyId,
-    offlineUntil: snap.bundle.offlineUntil,
-    fresh: snap.fresh,
-  };
-}
 
-  private reportBlockedIp(ip: string, reason: string, autoBlockMinutes: number) {
+  private reportBlockedIp(
+    ip: string,
+    reason: string,
+    autoBlockMinutes: number,
+    currentBundleSequence: string,
+  ) {
     if (autoBlockMinutes <= 0) return;
 
-    const expiresAtMs = Date.now() + autoBlockMinutes * 60_000;
+    const now = Date.now();
+    const expiresAtMs = now + autoBlockMinutes * 60_000;
     const existing = this.localBlockedIps.get(ip);
 
-    if (existing && existing > Date.now() + 10_000) return;
+    if (existing && existing.expiresAtMs > now + 10_000) return;
 
-    this.localBlockedIps.set(ip, expiresAtMs);
+    this.localBlockedIps.set(ip, {
+      expiresAtMs,
+      blockedAtMs: now,
+      bundleSequence: BigInt(currentBundleSequence),
+    });
 
     if (this.localBlockedIps.size > 5000) {
-      const now = Date.now();
-
-      for (const [k, exp] of this.localBlockedIps) {
-        if (exp <= now) this.localBlockedIps.delete(k);
+      for (const [k, entry] of this.localBlockedIps) {
+        if (entry.expiresAtMs <= now) this.localBlockedIps.delete(k);
       }
     }
+
     if (this.options.syncMode === "request") {
       return;
     }
+
     void this.fetchImpl(`${this.controlPlane}/api/v1/ddos/report-block`, {
       method: "POST",
       headers: {
@@ -196,45 +212,45 @@ getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
       });
     }
 
-const record = (result: AgentBouncerVerificationResult) => {
-  const wouldBlock = !result.allowed;
-  const isDdosBlock = result.reason === "ip_blocked" || result.reason === "rate_limit_exceeded";
-  const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY" && !isDdosBlock;
+    const record = (result: AgentBouncerVerificationResult) => {
+      const wouldBlock = !result.allowed;
+      const isDdosBlock = result.reason === "ip_blocked" || result.reason === "rate_limit_exceeded";
+      const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY" && !isDdosBlock;
 
-  const normalized: AgentBouncerVerificationResult = {
-    ...result,
-    allowed: monitorOnly ? true : result.allowed,
-    reason: monitorOnly ? null : result.reason,
-    request: result.request ?? {
-      method: options.request.method,
-      path: new URL(url).pathname,
-      action: options.action ?? null,
-      tool: options.tool ?? null,
-      expectedTag: options.expectedTag ?? null,
-      tag: null,
-    },
-    policy: {
-      ...result.policy,
-      mode: snapshot.bundle.project.policyMode,
-      wouldBlockReason: wouldBlock
-        ? (result.reason ?? result.policy?.wouldBlockReason ?? "access_denied")
-        : null,
-    },
-    checks: {
-      ...result.checks,
-      policy:
-        monitorOnly && wouldBlock
-          ? "monitor_only"
-          : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
-    },
-  };
+      const normalized: AgentBouncerVerificationResult = {
+        ...result,
+        allowed: monitorOnly ? true : result.allowed,
+        reason: monitorOnly ? null : result.reason,
+        request: result.request ?? {
+          method: options.request.method,
+          path: new URL(url).pathname,
+          action: options.action ?? null,
+          tool: options.tool ?? null,
+          expectedTag: options.expectedTag ?? null,
+          tag: null,
+        },
+        policy: {
+          ...result.policy,
+          mode: snapshot.bundle.project.policyMode,
+          wouldBlockReason: wouldBlock
+            ? (result.reason ?? result.policy?.wouldBlockReason ?? "access_denied")
+            : null,
+        },
+        checks: {
+          ...result.checks,
+          policy:
+            monitorOnly && wouldBlock
+              ? "monitor_only"
+              : (result.checks?.policy ?? (result.allowed ? "matched" : "blocked")),
+        },
+      };
 
-  if (monitorOnly) {
-    delete normalized.hint;
-  }
+      if (monitorOnly) {
+        delete normalized.hint;
+      }
 
-  return this.record(normalized);
-};
+      return this.record(normalized);
+    };
 
     const bundleDdos = snapshot.bundle.project.ddos;
     const rlOverride = this.options.rateLimit;
@@ -260,19 +276,28 @@ const record = (result: AgentBouncerVerificationResult) => {
 
     if (clientIp) {
       const now = Date.now();
-      const localExp = this.localBlockedIps.get(clientIp);
+      const localEntry = this.localBlockedIps.get(clientIp);
 
-      if (localExp !== undefined && localExp <= now) {
+      if (localEntry !== undefined && localEntry.expiresAtMs <= now) {
         this.localBlockedIps.delete(clientIp);
       }
 
+      const activeLocal = localEntry !== undefined && localEntry.expiresAtMs > now ? localEntry : undefined;
       const isBlockedInBundle = bundleDdos?.blockedIps.includes(clientIp) ?? false;
-      const isBlockedLocally = localExp !== undefined && localExp > now;
 
-      if (!isBlockedInBundle && isBlockedLocally && snapshot.fresh) {
+      const clearedByNewerBundle =
+        activeLocal !== undefined &&
+        !isBlockedInBundle &&
+        this.options.syncMode !== "request" &&
+        snapshot.fresh &&
+        BigInt(snapshot.bundle.bundleSequence) > activeLocal.bundleSequence &&
+        Date.parse(snapshot.bundle.generatedAt) > activeLocal.blockedAtMs + 5_000;
+
+      if (clearedByNewerBundle) {
         this.localBlockedIps.delete(clientIp);
-      } else if (isBlockedInBundle || isBlockedLocally) {
-        const retryAfter = isBlockedLocally ? Math.max(1, Math.ceil((localExp - now) / 1000)) : 60;
+      } else if (isBlockedInBundle || activeLocal !== undefined) {
+        const retryAfter =
+          activeLocal !== undefined ? Math.max(1, Math.ceil((activeLocal.expiresAtMs - now) / 1000)) : 60;
 
         return record({
           verified: false,
@@ -288,7 +313,12 @@ const record = (result: AgentBouncerVerificationResult) => {
       const preDecision = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
 
       if (!preDecision.allowed) {
-        this.reportBlockedIp(clientIp, "rate_limit_ceiling_exceeded", autoBlockMinutes);
+        this.reportBlockedIp(
+          clientIp,
+          "rate_limit_ceiling_exceeded",
+          autoBlockMinutes,
+          snapshot.bundle.bundleSequence,
+        );
 
         return record({
           verified: false,
@@ -364,7 +394,12 @@ const record = (result: AgentBouncerVerificationResult) => {
       const anonDecision = await this.rateLimitStore.consume(`anon:${clientIp}`, anonLimit, windowMs);
 
       if (!anonDecision.allowed) {
-        this.reportBlockedIp(clientIp, "unverified_rate_limit_exceeded", autoBlockMinutes);
+        this.reportBlockedIp(
+          clientIp,
+          "unverified_rate_limit_exceeded",
+          autoBlockMinutes,
+          snapshot.bundle.bundleSequence,
+        );
 
         return record({
           ...result,

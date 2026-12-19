@@ -1,15 +1,27 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Official server-side SDK for signing and verifying AgentBouncer AI agent and MCP requests",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./mcp": { "types": "./dist/mcp.d.ts", "import": "./dist/mcp.js" },
-    "./contracts": { "types": "./dist/contracts.d.ts", "import": "./dist/contracts.js" }, 
-    "./policy": { "types": "./dist/policy.d.ts", "import": "./dist/policy.js" } 
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "import": "./dist/contracts.js"
+    },
+    "./policy": {
+      "types": "./dist/policy.d.ts",
+      "import": "./dist/policy.js"
+    }
   },
   "files": [
     "dist",
@@ -20,8 +32,11 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build": "npm run clean && tsc -p tsconfig.json",
-    "check": "tsc -p tsconfig.json --noEmit",
-    "prepublishOnly": "npm run build",
+    "check": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "prepublishOnly": "npm run check && npm test && npm run build",
     "pack:check": "npm pack --dry-run",
     "prepack": "npm run build"
   },
@@ -58,6 +73,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
-    "typescript": "^5.8.0"
+    "@vitest/coverage-v8": "^5.1.2",
+    "typescript": "^5.8.0",
+    "vitest": "^5.1.2"
   }
 }

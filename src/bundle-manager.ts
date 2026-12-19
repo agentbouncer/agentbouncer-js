@@ -54,11 +54,13 @@ export class PolicyBundleManager {
   private timer: ReturnType<typeof setInterval> | null = null;
   private refreshPromise: Promise<void> | null = null;
   private nextRefreshAt = 0;
+  private started = false;
   private closed = false;
   private readonly abort = new AbortController();
   private readonly trustedKeys: Record<string, Record<string, unknown>>;
   private bundleSha256: string | null = null;
   private bundleKeyId: string | null = null;
+
   constructor(private readonly options: PolicyBundleManagerOptions) {
     if (
       !Number.isFinite(options.syncIntervalMs) ||
@@ -77,7 +79,12 @@ export class PolicyBundleManager {
     } catch {}
   }
 
-  private async validate(signed: string): Promise<{ bundle: PolicyBundle; kid: string }> {
+  private async validate(
+    signed: string,
+    options?: { checkRollback?: boolean },
+  ): Promise<{ bundle: PolicyBundle; kid: string }> {
+    const checkRollback = options?.checkRollback ?? true;
+
     if (Buffer.byteLength(signed, "utf8") > 32 * 1024 * 1024) {
       throw new Error("snapshot_too_large");
     }
@@ -105,7 +112,7 @@ export class PolicyBundleManager {
     });
 
     const bundle = BundleSchema.parse(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(verified.payload))
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(verified.payload)),
     );
 
     if (bundle.issuer !== this.options.bundleIssuer || bundle.projectId !== this.options.projectId) {
@@ -116,7 +123,7 @@ export class PolicyBundleManager {
       throw new Error("bundle_generated_in_future");
     }
 
-    if (this.bundle) {
+    if (checkRollback && this.bundle) {
       const previous = BigInt(this.bundle.bundleSequence);
       const incoming = BigInt(bundle.bundleSequence);
 
@@ -135,7 +142,7 @@ export class PolicyBundleManager {
   private assertUsable(bundle: PolicyBundle) {
     const limit = Math.min(
       Date.parse(bundle.offlineUntil),
-      Date.parse(bundle.generatedAt) + this.options.maxOfflineMs
+      Date.parse(bundle.generatedAt) + this.options.maxOfflineMs,
     );
 
     if (Date.now() >= limit) {
@@ -156,7 +163,7 @@ export class PolicyBundleManager {
       throw new Error("bundle_manager_closed");
     }
 
-    if (this.timer) {
+    if (this.started) {
       return;
     }
 
@@ -173,13 +180,20 @@ export class PolicyBundleManager {
 
     if (this.options.bootstrapSignedBundle) {
       const signed = this.options.bootstrapSignedBundle;
-      const { bundle, kid } = await this.validate(signed);
+      const { bundle, kid } = await this.validate(signed, { checkRollback: false });
 
-      this.assertUsable(bundle);
+      const shouldInstallBootstrap =
+        !this.bundle || BigInt(bundle.bundleSequence) > BigInt(this.bundle.bundleSequence);
 
-      await this.options.snapshotStore.save(signed);
-
-      this.install(bundle, signed, kid, null);
+      if (shouldInstallBootstrap) {
+        try {
+          this.assertUsable(bundle);
+          await this.options.snapshotStore.save(signed);
+          this.install(bundle, signed, kid, null);
+        } catch (error) {
+          this.report(error);
+        }
+      }
     }
 
     let usable = false;
@@ -200,9 +214,10 @@ export class PolicyBundleManager {
         this.report(error);
       });
     }
-    
+
     this.getSnapshot();
-    
+    this.started = true;
+
     if (this.options.syncMode === "request") {
       return;
     }
@@ -213,7 +228,7 @@ export class PolicyBundleManager {
           this.report(error);
         });
       },
-      this.options.syncIntervalMs * (0.9 + Math.random() * 0.2)
+      this.options.syncIntervalMs * (0.9 + Math.random() * 0.2),
     );
 
     this.timer.unref?.();
@@ -223,11 +238,11 @@ export class PolicyBundleManager {
     if (this.closed) {
       return Promise.reject(new Error("bundle_manager_closed"));
     }
-  
+
     if (this.refreshPromise) {
       return this.refreshPromise;
     }
-  
+
     this.refreshPromise = this.performRefresh()
       .then(
         () => {
@@ -242,24 +257,24 @@ export class PolicyBundleManager {
       .finally(() => {
         this.refreshPromise = null;
       });
-  
+
     return this.refreshPromise;
   }
-  
+
   async refreshForRequest(): Promise<void> {
     if (this.options.syncMode !== "request") {
       return;
     }
-  
+
     if (this.refreshPromise) {
       await this.refreshPromise.catch(() => {});
       return;
     }
-  
+
     if (Date.now() < this.nextRefreshAt) {
       return;
     }
-  
+
     try {
       await this.refresh();
     } catch (error) {
@@ -328,9 +343,9 @@ export class PolicyBundleManager {
     if (this.closed || !this.bundle || !this.signedBundle || !this.bundleSha256 || !this.bundleKeyId) {
       throw new Error("policy_bundle_not_loaded");
     }
-  
+
     this.assertUsable(this.bundle);
-  
+
     return {
       bundle: this.bundle,
       signedBundle: this.signedBundle,

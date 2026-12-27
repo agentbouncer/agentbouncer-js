@@ -20,7 +20,7 @@ import type {
 import { UcpProfileResolver } from "./ucp-resolver.js";
 import { createAcpPassportVerifier, createConstantTimeTokenMatcher } from "./verifiers.js";
 
-const SDK_VERSION = "1.2.0";
+const SDK_VERSION = "1.2.1";
 
 type LocalBlockedIpEntry = {
   expiresAtMs: number;
@@ -98,7 +98,8 @@ export class AgentBouncer {
       fetch: fetchImplementation,
     });
 
-    this.acpEnabled = options.acp?.enabled !== false;
+    this.acpEnabled =
+      options.acp?.enabled === true || (options.acp?.bearerTokens?.length ?? 0) > 0;
     this.acpTokenMatcher = createConstantTimeTokenMatcher(options.acp?.bearerTokens ?? []);
 
     const builtInVerifiers: CustomPassportVerifier[] = [];
@@ -370,12 +371,39 @@ export class AgentBouncer {
         });
       }
     }
-
+    const enforceFailedCandidateLimits = async (): Promise<AgentBouncerVerificationResult | null> => {
+      if (!ddosEnabled || !clientIp || !hasCandidateSignature) return null;
+      const ceilRes = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
+      if (!ceilRes.allowed) {
+        this.reportBlockedIp(clientIp, "rate_limit_ceiling_exceeded", autoBlockMinutes, snapshot.bundle.bundleSequence);
+        return record({
+          verified: false,
+          allowed: false,
+          reason: "rate_limit_exceeded",
+          retryAfterSeconds: ceilRes.retryAfterSeconds,
+          checks: { rateLimit: "exceeded", policy: "blocked" },
+        });
+      }
+      const anonRes = await this.rateLimitStore.consume(`anon:${clientIp}`, anonLimit, windowMs);
+      if (!anonRes.allowed) {
+        this.reportBlockedIp(clientIp, "unverified_rate_limit_exceeded", autoBlockMinutes, snapshot.bundle.bundleSequence);
+        return record({
+          verified: false,
+          allowed: false,
+          reason: "rate_limit_exceeded",
+          retryAfterSeconds: anonRes.retryAfterSeconds,
+          checks: { rateLimit: "exceeded", policy: "blocked" },
+        });
+      }
+      return null;
+    };
     let digest;
 
     try {
       digest = await verifyRequestContentDigest(options.request, this.options.maxBodyBytes ?? 1024 * 1024);
     } catch {
+      const rlBlocked = await enforceFailedCandidateLimits();
+      if (rlBlocked) return rlBlocked;
       return record({
         verified: false,
         allowed: false,
@@ -385,6 +413,8 @@ export class AgentBouncer {
     }
 
     if (digest.present && digest.valid !== true) {
+      const rlBlocked = await enforceFailedCandidateLimits();
+      if (rlBlocked) return rlBlocked;
       return record({
         verified: false,
         allowed: false,
@@ -404,6 +434,8 @@ export class AgentBouncer {
             : extractBearer(options.request.headers.get("authorization"));
       userToken = this.resolveOAuthUserToken(extracted, options.request.headers);
     } catch {
+      const rlBlocked = await enforceFailedCandidateLimits();
+      if (rlBlocked) return rlBlocked;
       return record({
         verified: false,
         allowed: false,

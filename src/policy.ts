@@ -127,20 +127,25 @@ export function evaluatePolicy(params: {
       continue;
     }
 
-    if (signature.status === "valid" && (rule.minTrustScore > 0 || rule.maxAbuseScore < 100)) {
-      if (!signature.provider) {
-        if (rule.minTrustScore > 0) {
-          blockedByReputation = true;
-          continue;
-        }
-      } else {
-        const trustScore = signature.provider.trustScore ?? 0;
-        const abuseScore = signature.provider.abuseScore ?? 0;
+if (rule.minTrustScore > 0 || rule.maxAbuseScore < 100) {
+      if (signature.status === "valid") {
+        if (!signature.provider) {
+          if (rule.minTrustScore > 0) {
+            blockedByReputation = true;
+            continue;
+          }
+        } else {
+          const trustScore = signature.provider.trustScore ?? 0;
+          const abuseScore = signature.provider.abuseScore ?? 0;
 
-        if (trustScore < rule.minTrustScore || abuseScore > rule.maxAbuseScore) {
-          blockedByReputation = true;
-          continue;
+          if (trustScore < rule.minTrustScore || abuseScore > rule.maxAbuseScore) {
+            blockedByReputation = true;
+            continue;
+          }
         }
+      } else if (!needsSignature) {
+        blockedByReputation = true;
+        continue;
       }
     }
 

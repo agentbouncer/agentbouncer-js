@@ -129,6 +129,9 @@ export const PolicySchema = z
       if (rule.oauthScopes.length > 0 && !needsOAuth) {
         ctx.addIssue({ code: "custom", message: "oauthScopes require OAuth" });
       }
+      if ((rule.minTrustScore > 0 || rule.maxAbuseScore < 100) && !needsSignature) {
+        ctx.addIssue({ code: "custom", message: "reputation bounds require signature" });
+      }
     }
   });
 

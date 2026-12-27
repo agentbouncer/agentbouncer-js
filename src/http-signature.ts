@@ -414,7 +414,11 @@ export async function verifyHttpSignature(params: {
     if (outcome.status === "valid") {
       return outcome;
     }
-    lastFailure = outcome;
+    const isNonSpoofing = (r: HttpSignatureResult | null) =>
+      r?.status === "invalid" && (r.reason === "unknown_keyid" || r.reason === "unsupported_tag");
+    if (!lastFailure || (isNonSpoofing(lastFailure) && !isNonSpoofing(outcome))) {
+      lastFailure = outcome;
+    }
   }
 
   return (

@@ -102,7 +102,6 @@ const TIER_2_RUNTIME_SCHEMES = new Set([
 const STANDALONE_IDENTITY_SCHEMES = new Set([
     "agentbouncer_passport",
     "world_agentkit",
-    "world_agent_pass",
     "spiffe",
     "mtls_client_cert",
     "enterprise_oidc",
@@ -134,7 +133,8 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
     verifiedPassports.find(
       (passport) =>
         STANDALONE_IDENTITY_SCHEMES.has(passport.scheme) &&
-        (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false),
+        (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false) &&
+        (passport.scheme !== "acp" || passport.assertionType === "ACP_MERCHANT_TOKEN"),
     ) ?? null;
 
   const hasVerifiedAcpToken = verifiedPassports.some(

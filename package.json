@@ -1,6 +1,6 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Official server-side SDK for signing and verifying AI agent, MCP, Google UCP, and OpenAI/Stripe ACP commerce requests",
   "type": "module",
   "main": "./dist/index.js",

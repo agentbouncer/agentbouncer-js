@@ -11,6 +11,9 @@ function none(): AgentBouncerOAuthResult {
     sub: null,
     issuer: null,
     clientId: null,
+    acr: null,
+    amr: [],
+    authTime: null,
     actor: null,
     workloadType: null,
     scopes: [],
@@ -157,12 +160,24 @@ export async function verifyLocalOAuthToken(
         ? "autonomous_app"
         : null;
 
+const acr = typeof payload.acr === "string" && payload.acr.trim() ? payload.acr.trim().slice(0, 300) : null;
+    const amr = Array.isArray(payload.amr)
+      ? payload.amr.filter((item): item is string => typeof item === "string" && item.length > 0).slice(0, 20)
+      : [];
+    const authTime =
+      typeof payload.auth_time === "number" && Number.isFinite(payload.auth_time)
+        ? Math.trunc(payload.auth_time)
+        : null;
+
     return {
       status: "valid",
       authenticated: true,
       sub: payload.sub,
       issuer: issuer.issuer,
       clientId,
+      acr,
+      amr,
+      authTime,
       actor: parseActor(payload),
       workloadType,
       scopes,

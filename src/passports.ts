@@ -12,11 +12,17 @@ import type {
 } from "./types.js";
 
 const passportJwksCache = new WeakMap<object, ReturnType<typeof createLocalJWKSet>>();
+const DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS = 5 * 60 * 1000; // 5 minutes per @worldcoin/agentkit spec
+const CLOCK_SKEW_MS = 30_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * Supports raw JSON, standard Base64 (`btoa(JSON.stringify(...))` used by @worldcoin/agentkit >= 0.2.x),
+ * and Base64URL encodings.
+ */
 function decodeAgentKitPayload(rawHeader: string): Record<string, unknown> | null {
   const trimmed = rawHeader.trim();
   if (!trimmed || trimmed.length > 16_384) {
@@ -29,8 +35,10 @@ function decodeAgentKitPayload(rawHeader: string): Record<string, unknown> | nul
       return isRecord(parsed) ? parsed : null;
     }
 
-    const decoded = Buffer.from(trimmed, "base64url").toString("utf8");
-    if (decoded.startsWith("{")) {
+    const normalizedB64 = trimmed.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+    const padLen = (4 - (normalizedB64.length % 4)) % 4;
+    const decoded = Buffer.from(normalizedB64 + "=".repeat(padLen), "base64").toString("utf8");
+    if (decoded.trim().startsWith("{")) {
       const parsed: unknown = JSON.parse(decoded);
       return isRecord(parsed) ? parsed : null;
     }
@@ -219,25 +227,49 @@ async function inspectPortablePassportJwt(params: {
 
 async function inspectWorldAgentKitHeader(params: {
   rawHeader: string | null;
-  context: AgentKitVerificationContext;
+  url: string;
+  method: string;
   verifier?: AgentKitVerifier;
 }): Promise<AgentPassportEvidence | null> {
-  const { rawHeader, context, verifier } = params;
+  const { rawHeader, url, method, verifier } = params;
   if (!rawHeader) {
     return null;
   }
 
   const parsed = decodeAgentKitPayload(rawHeader);
+  if (!parsed && verifier) {
+    return {
+      scheme: "world_agentkit",
+      assertionType: "HUMAN_BACKED_WALLET",
+      source: "header",
+      status: "invalid",
+      issuer: "world-agentbook",
+      subject: null,
+      humanId: null,
+      score: 0,
+      claims: { reason: "malformed_agentkit_header" },
+    };
+  }
+
   const address = typeof parsed?.address === "string" ? parsed.address.trim().slice(0, 128) : null;
   const chainId =
     typeof parsed?.chainId === "string" || typeof parsed?.chainId === "number"
       ? String(parsed.chainId).slice(0, 64)
       : null;
+  const signatureType = typeof parsed?.type === "string" ? parsed.type.trim().slice(0, 32) : null;
+  const nonce = typeof parsed?.nonce === "string" ? parsed.nonce.trim().slice(0, 128) : null;
   const domain = typeof parsed?.domain === "string" ? parsed.domain.trim().slice(0, 255) : null;
+  const uri = typeof parsed?.uri === "string" ? parsed.uri.trim().slice(0, 1024) : null;
+
+  const issuedAt = typeof parsed?.issuedAt === "string" ? Date.parse(parsed.issuedAt) : null;
+  const notBefore = typeof parsed?.notBefore === "string" ? Date.parse(parsed.notBefore) : null;
   const expirationTime = typeof parsed?.expirationTime === "string" ? Date.parse(parsed.expirationTime) : null;
 
-  const expectedHost = new URL(context.url).host.toLowerCase();
-  if (domain && domain.toLowerCase() !== expectedHost) {
+  const parsedTarget = new URL(url);
+  const expectedHost = parsedTarget.host.toLowerCase();
+  const expectedHostname = parsedTarget.hostname.toLowerCase();
+
+  if (domain && domain.toLowerCase() !== expectedHost && domain.toLowerCase() !== expectedHostname) {
     return {
       scheme: "world_agentkit",
       assertionType: "HUMAN_BACKED_WALLET",
@@ -251,7 +283,74 @@ async function inspectWorldAgentKitHeader(params: {
     };
   }
 
-  if (expirationTime !== null && (!Number.isFinite(expirationTime) || expirationTime <= Date.now() - 30_000)) {
+  if (uri) {
+    let uriHost: string | null = null;
+    try {
+      uriHost = new URL(uri).host.toLowerCase();
+    } catch {
+      uriHost = null;
+    }
+    if (!uriHost || uriHost !== expectedHost) {
+      return {
+        scheme: "world_agentkit",
+        assertionType: "HUMAN_BACKED_WALLET",
+        source: "header",
+        status: "invalid",
+        issuer: "world-agentbook",
+        subject: address,
+        humanId: null,
+        score: 0,
+        claims: { reason: "uri_mismatch", uri, expectedHost },
+      };
+    }
+  }
+
+  const now = Date.now();
+
+  if (issuedAt !== null) {
+    if (!Number.isFinite(issuedAt) || issuedAt > now + CLOCK_SKEW_MS) {
+      return {
+        scheme: "world_agentkit",
+        assertionType: "HUMAN_BACKED_WALLET",
+        source: "header",
+        status: "invalid",
+        issuer: "world-agentbook",
+        subject: address,
+        humanId: null,
+        score: 0,
+        claims: { reason: "invalid_issued_at" },
+      };
+    }
+    if (expirationTime === null && issuedAt <= now - (DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS + CLOCK_SKEW_MS)) {
+      return {
+        scheme: "world_agentkit",
+        assertionType: "HUMAN_BACKED_WALLET",
+        source: "header",
+        status: "invalid",
+        issuer: "world-agentbook",
+        subject: address,
+        humanId: null,
+        score: 0,
+        claims: { reason: "expired" },
+      };
+    }
+  }
+
+  if (notBefore !== null && (!Number.isFinite(notBefore) || notBefore > now + CLOCK_SKEW_MS)) {
+    return {
+      scheme: "world_agentkit",
+      assertionType: "HUMAN_BACKED_WALLET",
+      source: "header",
+      status: "invalid",
+      issuer: "world-agentbook",
+      subject: address,
+      humanId: null,
+      score: 0,
+      claims: { reason: "not_yet_valid" },
+    };
+  }
+
+  if (expirationTime !== null && (!Number.isFinite(expirationTime) || expirationTime <= now - CLOCK_SKEW_MS)) {
     return {
       scheme: "world_agentkit",
       assertionType: "HUMAN_BACKED_WALLET",
@@ -264,6 +363,16 @@ async function inspectWorldAgentKitHeader(params: {
       claims: { reason: "expired" },
     };
   }
+
+  const context: AgentKitVerificationContext = {
+    url,
+    method,
+    parsedPayload: parsed,
+    address,
+    chainId,
+    signatureType,
+    nonce,
+  };
 
   if (verifier) {
     try {
@@ -278,7 +387,11 @@ async function inspectWorldAgentKitHeader(params: {
           subject: checked.walletAddress ?? address,
           humanId: null,
           score: 0,
-          claims: { reason: checked.reason ?? "verification_failed", chainId: checked.chainId ?? chainId },
+          claims: {
+            reason: checked.reason ?? "verification_failed",
+            chainId: checked.chainId ?? chainId,
+            ...(signatureType ? { signatureType } : {}),
+          },
         };
       }
 
@@ -288,10 +401,15 @@ async function inspectWorldAgentKitHeader(params: {
         source: "header",
         status: "verified",
         issuer: "world-agentbook",
-        subject: checked.walletAddress,
+        subject: checked.walletAddress ?? address,
         humanId: checked.humanId ?? null,
         score: checked.humanId ? 90 : 70,
-        claims: { chainId: checked.chainId ?? chainId, humanBacked: Boolean(checked.humanId) },
+        claims: {
+          chainId: checked.chainId ?? chainId,
+          humanBacked: Boolean(checked.humanId),
+          ...(signatureType ? { signatureType } : {}),
+          ...(nonce ? { nonce } : {}),
+        },
       };
     } catch {
       return {
@@ -317,7 +435,12 @@ async function inspectWorldAgentKitHeader(params: {
     subject: address,
     humanId: null,
     score: null,
-    claims: { chainId, domain },
+    claims: {
+      chainId,
+      domain,
+      ...(signatureType ? { signatureType } : {}),
+      ...(nonce ? { nonce } : {}),
+    },
   };
 }
 
@@ -325,6 +448,8 @@ export async function resolveRequestPassports(params: {
   bundle: AgentBouncerPolicyBundle;
   provider: AgentBouncerPolicyBundle["providers"][number] | null;
   signatureAgent: string | null;
+  signatureProtocol?: "web-bot-auth" | "google_ucp" | "ucp" | null;
+  ucpProfileUrl?: string | null;
   signerJwk: Record<string, unknown> | null;
   oauth: AgentBouncerOAuthResult;
   headers: Headers;
@@ -337,6 +462,8 @@ export async function resolveRequestPassports(params: {
     bundle,
     provider,
     signatureAgent,
+    signatureProtocol,
+    ucpProfileUrl,
     signerJwk,
     oauth,
     headers,
@@ -374,6 +501,86 @@ export async function resolveRequestPassports(params: {
         humanId: item.humanId ?? null,
         score: item.score,
         claims: item.claims,
+      });
+    }
+  }
+
+  if (signatureProtocol === "google_ucp" || signatureProtocol === "ucp") {
+    const hasUcpScheme = passports.some((p) => p.scheme === "ucp" && p.status === "verified");
+    if (!hasUcpScheme) {
+      passports.push({
+        scheme: "ucp",
+        assertionType: "UCP_RFC9421_SIGNATURE",
+        source: "header",
+        status: "verified",
+        issuer: signatureAgent ?? "ucp",
+        subject: ucpProfileUrl ?? signatureAgent,
+        humanId: oauth.authenticated ? oauth.sub : null,
+        score: signatureProtocol === "google_ucp" ? 95 : 80,
+        claims: { popBound: true },
+      });
+    }
+
+    if (
+      signatureProtocol === "google_ucp" &&
+      !passports.some((p) => p.scheme === "google_ucp" && p.status === "verified")
+    ) {
+      passports.push({
+        scheme: "google_ucp",
+        assertionType: "GOOGLE_UCP_PLATFORM",
+        source: "header",
+        status: "verified",
+        issuer: signatureAgent ?? "https://ucp.goog",
+        subject: ucpProfileUrl ?? signatureAgent,
+        humanId: oauth.authenticated ? oauth.sub : null,
+        score: 95,
+        claims: { popBound: true },
+      });
+    }
+  }
+
+  // World Agent Pass (https://auth.world.org / https://world.org/oidc/acr/*)
+  const isWorldIdIssuer =
+    oauth.issuer === "https://auth.world.org" || oauth.issuer === "https://sandbox.auth.world.org";
+  const isWorldAcr = typeof oauth.acr === "string" && oauth.acr.startsWith("https://world.org/oidc/acr/");
+  if (oauth.authenticated && (isWorldIdIssuer || isWorldAcr)) {
+    const isOrb = typeof oauth.acr === "string" && oauth.acr.includes("/orb");
+    const isSelfie =
+      typeof oauth.acr === "string" && (oauth.acr.includes("/selfie") || oauth.acr.includes("face"));
+    const worldScore = isOrb ? 95 : isSelfie ? 90 : 85;
+
+    passports.push({
+      scheme: "world_agent_pass",
+      assertionType: isOrb
+        ? "WORLD_ID_ORB_VERIFIED"
+        : isSelfie
+          ? "WORLD_ID_SELFIE_VERIFIED"
+          : "WORLD_ID_AGENT_PASS",
+      source: "oauth",
+      status: "verified",
+      issuer: oauth.issuer ?? "https://auth.world.org",
+      subject: oauth.sub,
+      humanId: oauth.sub,
+      score: worldScore,
+      claims: {
+        ...(oauth.acr ? { acr: oauth.acr } : {}),
+        ...(oauth.authTime ? { authTime: oauth.authTime } : {}),
+      },
+    });
+
+    if (
+      (isOrb || isSelfie) &&
+      !passports.some((p) => p.scheme === "human_verified" && p.status === "verified")
+    ) {
+      passports.push({
+        scheme: "human_verified",
+        assertionType: isOrb ? "WORLD_ID_ORB" : "WORLD_ID_SELFIE",
+        source: "oauth",
+        status: "verified",
+        issuer: oauth.issuer ?? "https://auth.world.org",
+        subject: oauth.sub,
+        humanId: oauth.sub,
+        score: worldScore,
       });
     }
   }
@@ -429,7 +636,8 @@ export async function resolveRequestPassports(params: {
   const agentKitHeader = headers.get("agentkit") ?? headers.get("x-agentkit");
   const agentKitPassport = await inspectWorldAgentKitHeader({
     rawHeader: agentKitHeader,
-    context: { url, method },
+    url,
+    method,
     verifier: agentKitVerifier,
   });
   if (agentKitPassport) {
@@ -454,6 +662,7 @@ export async function resolveRequestPassports(params: {
         });
       }
     } catch {
+      // Ignore malformed card URL hint
     }
   }
 
@@ -477,6 +686,7 @@ export async function resolveRequestPassports(params: {
           passports.push(out);
         }
       } catch {
+        // Ignore faulty external plugin
       }
     }
   }

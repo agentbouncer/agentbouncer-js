@@ -1,7 +1,7 @@
 {
   "name": "@agentbouncer/sdk",
-  "version": "1.1.1",
-  "description": "Official server-side SDK for signing and verifying AgentBouncer AI agent and MCP requests",
+  "version": "1.2.0",
+  "description": "Official server-side SDK for signing and verifying AI agent, MCP, Google UCP, and OpenAI/Stripe ACP commerce requests",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,6 +13,10 @@
     "./mcp": {
       "types": "./dist/mcp.d.ts",
       "import": "./dist/mcp.js"
+    },
+    "./commerce": {
+      "types": "./dist/commerce.d.ts",
+      "import": "./dist/commerce.js"
     },
     "./contracts": {
       "types": "./dist/contracts.d.ts",
@@ -45,6 +49,10 @@
     "mcp",
     "oauth",
     "ai-agent",
+    "google-ucp",
+    "universal-commerce-protocol",
+    "acp",
+    "agentic-commerce",
     "http-message-signatures",
     "web-bot-auth",
     "RFC 9421",

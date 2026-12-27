@@ -15,6 +15,7 @@ export type VerifyMcpRequestOptions = Omit<VerifyRequestOptions, "action" | "too
   resourceMetadataUrl?: string;
   maxBodyBytes?: number;
   allowBatch?: boolean;
+  poweredByHeader?: boolean;
 };
 
 export type McpGuardResult =
@@ -104,8 +105,9 @@ export function createMcpDenialResponse(params: {
   requestUrl: string;
   resourceMetadataUrl?: string;
   jsonRpcId?: string | number | null;
+  poweredByHeader?: boolean;
 }): Response {
-  const { verification, requestUrl, resourceMetadataUrl, jsonRpcId = null } = params;
+  const { verification, requestUrl, resourceMetadataUrl, jsonRpcId = null, poweredByHeader = true } = params;
   if (verification.reason === "policy_snapshot_unavailable") {
     return Response.json(
       {
@@ -114,12 +116,19 @@ export function createMcpDenialResponse(params: {
         error: {
           code: -32053,
           message: "AgentBouncer policy unavailable",
-          data: { reason: verification.reason },
+          data: {
+            reason: verification.reason,
+            ...(poweredByHeader ? { protectedBy: "https://agentbouncer.io" } : {}),
+          },
         },
       },
       {
         status: 503,
-        headers: { "cache-control": "no-store", "retry-after": "5" },
+        headers: {
+          "cache-control": "private, no-store",
+          "retry-after": "5",
+          ...(poweredByHeader ? { "x-protected-by": "AgentBouncer" } : {}),
+        },
       },
     );
   }
@@ -127,12 +136,16 @@ export function createMcpDenialResponse(params: {
   const isRateLimited = verification.reason === "rate_limit_exceeded" || verification.reason === "ip_blocked";
   const oauthNeeded = !isRateLimited && isOAuthRequired(verification);
   const scopeDenied = !isRateLimited && isOAuthScopeDenied(verification);
-  
+
   const status = isRateLimited ? 429 : scopeDenied ? 403 : oauthNeeded ? 401 : 403;
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
+    "cache-control": "private, no-store",
     ...(isRateLimited ? { "retry-after": String(verification.retryAfterSeconds ?? 60) } : {}),
+    ...(poweredByHeader ? { "x-protected-by": "AgentBouncer" } : {}),
+    ...(poweredByHeader && verification.decisionId
+      ? { "x-agentbouncer-decision-id": verification.decisionId }
+      : {}),
   });
 
   const wwwAuth = buildMcpWwwAuthenticateHeader({
@@ -154,25 +167,29 @@ export function createMcpDenialResponse(params: {
       verification.reason === "signature_agent_mismatch" ||
       verification.reason === "passport_required")
   ) {
-    headers.set("accept-signature", 'sig1=("@authority" "signature-agent");tag="web-bot-auth"');
+    headers.set(
+      "accept-signature",
+      'sig1=("@authority" "signature-agent");tag="web-bot-auth", sig-ucp=("@method" "@path" "@authority" "content-digest");tag="ucp-rest-request"',
+    );
   }
 
   const body = {
     jsonrpc: "2.0",
     id: jsonRpcId,
     error: {
-        code: isRateLimited ? -32029 : status === 401 ? -32001 : -32003,
-        message: isRateLimited
-          ? "Rate limit exceeded"
-          : status === 401
-            ? "Authentication required"
-            : scopeDenied
-              ? "Insufficient OAuth scope"
-              : "Access denied by AgentBouncer policy",
+      code: isRateLimited ? -32029 : status === 401 ? -32001 : -32003,
+      message: isRateLimited
+        ? "Rate limit exceeded"
+        : status === 401
+          ? "Authentication required"
+          : scopeDenied
+            ? "Insufficient OAuth scope"
+            : "Access denied by AgentBouncer policy",
       data: {
         reason: verification.reason ?? "access_denied",
         decisionId: verification.decisionId ?? null,
         ...(scopesIfAny(verification)),
+        ...(poweredByHeader ? { protectedBy: "https://agentbouncer.io" } : {}),
       },
     },
   };
@@ -217,6 +234,7 @@ export async function verifyMcpRequest(
           verification,
           requestUrl: effectiveUrl,
           resourceMetadataUrl,
+          poweredByHeader: options.poweredByHeader,
         }),
       };
     }
@@ -290,7 +308,7 @@ export async function verifyMcpRequest(
 
   const entries = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
 
-  if ((Array.isArray(parsedJson) && (!allowBatch || entries.length === 0 || entries.length > 50))) {
+  if (Array.isArray(parsedJson) && (!allowBatch || entries.length === 0 || entries.length > 50)) {
     const syntheticResult: AgentBouncerVerificationResult = {
       verified: false,
       allowed: false,
@@ -368,6 +386,7 @@ export async function verifyMcpRequest(
         requestUrl: effectiveUrl,
         resourceMetadataUrl,
         jsonRpcId: firstOp.jsonRpcId,
+        poweredByHeader: options.poweredByHeader,
       }),
     };
   }
@@ -393,6 +412,7 @@ export async function verifyMcpRequest(
             requestUrl: effectiveUrl,
             resourceMetadataUrl,
             jsonRpcId: op.jsonRpcId,
+            poweredByHeader: options.poweredByHeader,
           }),
         };
       }
@@ -409,6 +429,39 @@ export async function verifyMcpRequest(
   };
 }
 
+export function applyMcpResponseHeaders(
+  response: Response,
+  options?: { decisionId?: string | null; poweredByHeader?: boolean },
+): Response {
+  const showBrand = options?.poweredByHeader !== false;
+  const decisionId = options?.decisionId ?? null;
+
+  const needsCacheControl = !response.headers.has("cache-control");
+  const needsBrand = showBrand && !response.headers.has("x-protected-by");
+  const needsDecision = showBrand && Boolean(decisionId) && !response.headers.has("x-agentbouncer-decision-id");
+
+  if (!needsCacheControl && !needsBrand && !needsDecision) {
+    return response;
+  }
+
+  try {
+    if (needsCacheControl) response.headers.set("cache-control", "private, no-store");
+    if (needsBrand) response.headers.set("x-protected-by", "AgentBouncer");
+    if (needsDecision && decisionId) response.headers.set("x-agentbouncer-decision-id", decisionId);
+    return response;
+  } catch {
+    const cloned = new Headers(response.headers);
+    if (needsCacheControl) cloned.set("cache-control", "private, no-store");
+    if (needsBrand) cloned.set("x-protected-by", "AgentBouncer");
+    if (needsDecision && decisionId) cloned.set("x-agentbouncer-decision-id", decisionId);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: cloned,
+    });
+  }
+}
+
 export function withMcpProtection(
   bouncer: AgentBouncer,
   handler: (
@@ -420,11 +473,18 @@ export function withMcpProtection(
   return async (request: Request): Promise<Response> => {
     const guard = await verifyMcpRequest(bouncer, { ...options, request });
     if (!guard.allowed) {
-      return guard.response;
+      return applyMcpResponseHeaders(guard.response, {
+        decisionId: guard.verification.decisionId,
+        poweredByHeader: options?.poweredByHeader,
+      });
     }
-    return handler(request, {
+    const response = await handler(request, {
       verification: guard.verification,
       operations: guard.operations,
+    });
+    return applyMcpResponseHeaders(response, {
+      decisionId: guard.verification.decisionId,
+      poweredByHeader: options?.poweredByHeader,
     });
   };
 }

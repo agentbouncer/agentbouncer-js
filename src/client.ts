@@ -1,23 +1,26 @@
 // SDK/src/client.ts
-import { AgentBouncerDeniedError } from "./errors.js";
-import { collectVerificationHeaders } from "./headers.js";
-import { verifyRequestContentDigest } from "./digest.js";
 import { PolicyBundleManager } from "./bundle-manager.js";
-import { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
-import { MemoryReplayStore } from "./replay-store.js";
-import { extractClientIp, MemoryRateLimitStore, type AgentBouncerRateLimitStore } from "./rate-limit.js";
-import { TelemetryBuffer } from "./telemetry.js";
+import { verifyRequestContentDigest } from "./digest.js";
+import { AgentBouncerDeniedError } from "./errors.js";
+import { collectInMemorySignatureHeaders } from "./headers.js";
 import { verifyLocally } from "./local-verifier.js";
+import { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
+import { extractClientIp, MemoryRateLimitStore, type AgentBouncerRateLimitStore } from "./rate-limit.js";
+import { MemoryReplayStore } from "./replay-store.js";
+import { TelemetryBuffer } from "./telemetry.js";
 import type {
   AgentBouncerClientOptions,
+  AgentBouncerPolicyBundleSnapshot,
   AgentBouncerVerificationResult,
+  CustomPassportVerifier,
   ReportAgentFeedbackOptions,
   ReportAgentFeedbackResult,
   VerifyRequestOptions,
-  AgentBouncerPolicyBundleSnapshot,
 } from "./types.js";
+import { UcpProfileResolver } from "./ucp-resolver.js";
+import { createAcpPassportVerifier, createConstantTimeTokenMatcher } from "./verifiers.js";
 
-const SDK_VERSION = "1.1.1";
+const SDK_VERSION = "1.2.0";
 
 type LocalBlockedIpEntry = {
   expiresAtMs: number;
@@ -58,6 +61,10 @@ export class AgentBouncer {
   private readonly telemetry: TelemetryBuffer | null;
   private readonly replayStore;
   private readonly rateLimitStore: AgentBouncerRateLimitStore;
+  private readonly ucpResolver: UcpProfileResolver;
+  private readonly passportVerifiers: CustomPassportVerifier[];
+  private readonly acpTokenMatcher: (token: string | null) => boolean;
+  private readonly acpEnabled: boolean;
   private readonly localBlockedIps = new Map<string, LocalBlockedIpEntry>();
   private readonly controlPlane: string;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -86,6 +93,20 @@ export class AgentBouncer {
     this.fetchImpl = fetchImplementation;
     this.replayStore = options.replayStore ?? new MemoryReplayStore();
     this.rateLimitStore = options.rateLimit?.store ?? new MemoryRateLimitStore();
+    this.ucpResolver = new UcpProfileResolver({
+      ucp: options.ucp,
+      fetch: fetchImplementation,
+    });
+
+    this.acpEnabled = options.acp?.enabled !== false;
+    this.acpTokenMatcher = createConstantTimeTokenMatcher(options.acp?.bearerTokens ?? []);
+
+    const builtInVerifiers: CustomPassportVerifier[] = [];
+    if (this.acpEnabled) {
+      builtInVerifiers.push(createAcpPassportVerifier(options.acp));
+    }
+    this.passportVerifiers = [...builtInVerifiers, ...(options.passportVerifiers ?? [])];
+
     this.bundleManager = new PolicyBundleManager({
       apiKey: options.apiKey.trim(),
       projectId: options.projectId,
@@ -131,10 +152,6 @@ export class AgentBouncer {
     await this.bundleManager.refresh();
   }
 
-  /**
-   * Returns the active verified policy bundle JWS and digest metadata for server-side audit receipts.
-   * Note: signedBundle includes project rules and blocked IPs; expose only bundleSha256/bundleId publicly.
-   */
   getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
     if (this.closed) {
       throw new Error("agentbouncer_closed");
@@ -149,6 +166,25 @@ export class AgentBouncer {
       offlineUntil: snap.bundle.offlineUntil,
       fresh: snap.fresh,
     };
+  }
+
+  private resolveOAuthUserToken(rawBearer: string | null, headers: Headers): string | null {
+    if (!rawBearer) return null;
+    if (this.acpEnabled) {
+      if (this.acpTokenMatcher(rawBearer)) {
+        // Matched configured opaque ACP Bearer token -> do not pass to JWT OAuth verifier
+        return null;
+      }
+      if (
+        headers.has("api-version") &&
+        (this.options.acp?.bearerTokens?.length ?? 0) > 0 &&
+        rawBearer.split(".").length !== 3
+      ) {
+        // Non-JWT opaque token on an ACP request -> let ACP verifier return invalid_passport_acp
+        return null;
+      }
+    }
+    return rawBearer;
   }
 
   private reportBlockedIp(
@@ -309,7 +345,12 @@ export class AgentBouncer {
       }
     }
 
-    if (ddosEnabled && clientIp) {
+    // If request presents cryptographic RFC 9421 headers (e.g. Google UCP sig-ucp from shared egress IPs),
+    // evaluate signature first so verified TIER_1 platforms never suffer false 429s or IP auto-bans.
+    const hasCandidateSignature =
+      options.request.headers.has("signature") && options.request.headers.has("signature-input");
+
+    if (ddosEnabled && clientIp && !hasCandidateSignature) {
       const preDecision = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
 
       if (!preDecision.allowed) {
@@ -355,12 +396,13 @@ export class AgentBouncer {
     let userToken: string | null;
 
     try {
-      userToken =
+      const extracted =
         options.userToken !== undefined
           ? options.userToken
           : options.forwardAuthorization === false
             ? null
             : extractBearer(options.request.headers.get("authorization"));
+      userToken = this.resolveOAuthUserToken(extracted, options.request.headers);
     } catch {
       return record({
         verified: false,
@@ -375,12 +417,13 @@ export class AgentBouncer {
       snapshotFresh: snapshot.fresh,
       replayStore: this.replayStore,
       agentKitVerifier: this.options.agentKitVerifier,
-      passportVerifiers: this.options.passportVerifiers,
+      passportVerifiers: this.passportVerifiers,
+      ucpResolver: this.ucpResolver,
       snapshotMeta: { bundleSha256: snapshot.bundleSha256, bundleKeyId: snapshot.bundleKeyId },
       payload: {
         url,
         method: options.request.method,
-        headers: collectVerificationHeaders(options.request.headers),
+        headers: collectInMemorySignatureHeaders(options.request.headers),
         bodyPresent: options.request.body !== null,
         bodyDigest: digest.valid === true ? digest.contentDigest : null,
         action: options.action ?? null,
@@ -389,6 +432,27 @@ export class AgentBouncer {
         userToken,
       },
     });
+
+    const isVerifiedTier1GreenCorridor = result.verified && result.provider?.tier === "TIER_1";
+
+    if (ddosEnabled && clientIp && hasCandidateSignature && !isVerifiedTier1GreenCorridor) {
+      const deferredCeil = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
+      if (!deferredCeil.allowed) {
+        this.reportBlockedIp(
+          clientIp,
+          "rate_limit_ceiling_exceeded",
+          autoBlockMinutes,
+          snapshot.bundle.bundleSequence,
+        );
+        return record({
+          ...result,
+          allowed: false,
+          reason: "rate_limit_exceeded",
+          retryAfterSeconds: deferredCeil.retryAfterSeconds,
+          checks: { ...result.checks, rateLimit: "exceeded", policy: "blocked" },
+        });
+      }
+    }
 
     if (ddosEnabled && clientIp && !result.verified) {
       const anonDecision = await this.rateLimitStore.consume(`anon:${clientIp}`, anonLimit, windowMs);
@@ -439,11 +503,13 @@ export class AgentBouncer {
     let userToken: string | null = null;
 
     try {
-      if (options.userToken !== undefined) {
-        userToken = options.userToken;
-      } else if (options.forwardAuthorization !== false) {
-        userToken = extractBearer(options.request.headers.get("authorization"));
-      }
+      const extracted =
+        options.userToken !== undefined
+          ? options.userToken
+          : options.forwardAuthorization !== false
+            ? extractBearer(options.request.headers.get("authorization"))
+            : null;
+      userToken = this.resolveOAuthUserToken(extracted, options.request.headers);
     } catch {
       return this.record({
         verified: false,
@@ -468,11 +534,12 @@ export class AgentBouncer {
         },
       },
       agentKitVerifier: this.options.agentKitVerifier,
-      passportVerifiers: this.options.passportVerifiers,
+      passportVerifiers: this.passportVerifiers,
+      ucpResolver: this.ucpResolver,
       payload: {
         url,
         method: options.request.method,
-        headers: collectVerificationHeaders(options.request.headers),
+        headers: collectInMemorySignatureHeaders(options.request.headers),
         bodyPresent: options.request.body !== null,
         bodyDigest: verifiedDigest,
         action: options.action ?? null,

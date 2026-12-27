@@ -11,6 +11,7 @@ import type {
   AgentBouncerVerificationResult,
   AgentKitVerifier,
   CustomPassportVerifier,
+  UcpDynamicProviderResolver,
   VerifyPayloadOptions,
 } from "./types.js";
 
@@ -26,11 +27,12 @@ export async function verifyLocally(params: {
   agentKitVerifier?: AgentKitVerifier;
   snapshotFresh: boolean;
   passportVerifiers?: CustomPassportVerifier[];
+  ucpResolver?: UcpDynamicProviderResolver;
   payload: VerifyPayloadOptions;
   replayStore: AgentBouncerReplayStore;
   snapshotMeta?: { bundleSha256: string; bundleKeyId: string };
 }): Promise<AgentBouncerVerificationResult> {
-  const { bundle, payload, snapshotFresh, replayStore } = params;
+  const { bundle, payload, snapshotFresh, replayStore, ucpResolver } = params;
 
   let signature: SignatureResult;
 
@@ -39,6 +41,7 @@ export async function verifyLocally(params: {
       bundle,
       payload,
       replayStore,
+      ucpResolver,
     });
   } catch {
     signature = {
@@ -65,6 +68,8 @@ export async function verifyLocally(params: {
     bundle,
     provider,
     signatureAgent: signature.status === "valid" ? signature.signatureAgent : null,
+    signatureProtocol: signature.status === "valid" ? signature.protocol : null,
+    ucpProfileUrl: signature.status === "valid" ? signature.ucpProfileUrl : null,
     signerJwk: resolvedSignerJwk,
     oauth,
     headers,
@@ -78,25 +83,31 @@ export async function verifyLocally(params: {
   const verifiedPassports = passports.filter((item) => item.status === "verified");
   const verifiedPassportSchemes = verifiedPassports.map((item) => item.scheme);
 
-  const TIER_2_RUNTIME_SCHEMES = new Set([
+const TIER_2_RUNTIME_SCHEMES = new Set([
     "org_verified",
     "human_verified",
     "world_agentkit",
+    "world_agent_pass",
     "a2a_signed_card",
     "agentbouncer_passport",
     "enterprise_oidc",
     "spiffe",
     "mtls_client_cert",
     "skyfire_kya",
+    "ucp",
+    "google_ucp",
+    "acp",
   ]);
 
-  const STANDALONE_IDENTITY_SCHEMES = new Set([
+const STANDALONE_IDENTITY_SCHEMES = new Set([
     "agentbouncer_passport",
     "world_agentkit",
+    "world_agent_pass",
     "spiffe",
     "mtls_client_cert",
     "enterprise_oidc",
     "skyfire_kya",
+    "acp",
   ]);
 
   const canUpgradeSignedProvider = (passport: (typeof verifiedPassports)[number]) => {
@@ -108,7 +119,7 @@ export async function verifyLocally(params: {
       return true;
     }
 
-    if (passport.scheme === "mtls_client_cert" || passport.scheme === "spiffe") {
+    if (passport.scheme === "mtls_client_cert" || passport.scheme === "spiffe" || passport.scheme === "acp") {
       return true;
     }
 
@@ -126,15 +137,21 @@ export async function verifyLocally(params: {
         (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false),
     ) ?? null;
 
+  const hasVerifiedAcpToken = verifiedPassports.some(
+    (p) => p.scheme === "acp" && p.assertionType === "ACP_MERCHANT_TOKEN",
+  );
+
   const maxPassportScore = verifiedPassports.reduce((max, passport) => Math.max(max, passport.score ?? 75), 0);
 
   const effectiveTier = provider
     ? provider.tier === "TIER_3" && hasTier2Passport
       ? ("TIER_2" as const)
       : provider.tier
-    : hasTier2Passport
-      ? ("TIER_2" as const)
-      : ("TIER_3" as const);
+    : hasVerifiedAcpToken
+      ? ("TIER_1" as const)
+      : hasTier2Passport
+        ? ("TIER_2" as const)
+        : ("TIER_3" as const);
 
   const effectiveTrustScore = provider
     ? Math.max(provider.trustScore, hasTier2Passport ? Math.max(75, maxPassportScore) : 0)
@@ -189,6 +206,15 @@ export async function verifyLocally(params: {
   const matchedRule = decision.matchedRuleId
     ? bundle.project.policyConfig.rules.find((rule) => rule.id === decision.matchedRuleId)
     : null;
+
+  const detectedProtocol =
+    signature.status === "valid"
+      ? signature.protocol
+      : verifiedPassportSchemes.includes("acp")
+        ? "acp"
+        : oauth.authenticated
+          ? "oauth"
+          : null;
 
   const result: AgentBouncerVerificationResult = {
     decisionId: randomUUID(),
@@ -289,18 +315,19 @@ export async function verifyLocally(params: {
             securityPosture: 75,
           }
         : null,
-        request: {
-          method: payload.method ?? "GET",
-          path: new URL(payload.url).pathname,
-          action: payload.action ?? null,
-          tool: payload.tool ?? null,
-          expectedTag: payload.expectedTag ?? null,
-          tag: signature.status === "valid" ? signature.tag : null,
-          contentDigest: signature.status === "valid" ? signature.contentDigest : null,
-          contentDigestCovered: signature.status === "valid" ? signature.contentDigestCovered : false,
-          signatureCreated: signature.status === "valid" ? signature.created : null,
-          signatureExpires: signature.status === "valid" ? signature.expires : null,
-        },
+    request: {
+      method: payload.method ?? "GET",
+      path: new URL(payload.url).pathname,
+      protocol: detectedProtocol,
+      action: payload.action ?? null,
+      tool: payload.tool ?? null,
+      expectedTag: payload.expectedTag ?? null,
+      tag: signature.status === "valid" ? signature.tag : null,
+      contentDigest: signature.status === "valid" ? signature.contentDigest : null,
+      contentDigestCovered: signature.status === "valid" ? signature.contentDigestCovered : false,
+      signatureCreated: signature.status === "valid" ? signature.created : null,
+      signatureExpires: signature.status === "valid" ? signature.expires : null,
+    },
     policy: {
       mode: bundle.project.policyMode,
       wouldBlockReason: allowed ? null : decision.reason,

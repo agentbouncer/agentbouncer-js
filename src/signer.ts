@@ -1,14 +1,17 @@
 //SDK/src/signer.ts
-import { generateNonce, sign as signWebBotRequest } from "web-bot-auth";
-import { signerFromJWK } from "web-bot-auth/crypto";
-import { AgentBouncerError } from "./errors.js";
+import { randomBytes } from "node:crypto";
 import { createContentDigest } from "./digest.js";
+import { AgentBouncerError } from "./errors.js";
+import { deriveRfc9421Components, loadPrivateJwkSigner, sfString } from "./jwk-crypto.js";
+
+const SUPPORTED_SIGNER_TAGS = new Set(["web-bot-auth", "ucp-rest-request"]);
 
 export type AgentBouncerSignerOptions = {
   privateJwk: Record<string, unknown>;
   keyId?: string;
   signatureAgent: string;
   tag?: string;
+  label?: string;
   expiresInMs?: number;
 };
 
@@ -35,14 +38,42 @@ function toRequestBody(body: string | Uint8Array | null): BodyInit | null {
   return copy.buffer;
 }
 
-function normalizeSignatureAgent(value: string) {
+function normalizeSignatureAgent(value: string): string {
   const trimmed = value.trim();
 
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(trimmed);
+    } catch (cause) {
+      throw new AgentBouncerError("Invalid quoted Signature-Agent value.", {
+        code: "invalid_signature_agent",
+        cause,
+      });
+    }
+    if (typeof decoded !== "string" || !decoded.trim()) {
+      throw new AgentBouncerError("Signature-Agent is required.", {
+        code: "missing_signature_agent",
+      });
+    }
+    return sfString(decoded.trim().replace(/\/+$/, ""));
   }
 
-  return JSON.stringify(trimmed.replace(/\/+$/, ""));
+  const cleaned = trimmed.replace(/\/+$/, "");
+  if (!cleaned) {
+    throw new AgentBouncerError("Signature-Agent is required.", {
+      code: "missing_signature_agent",
+    });
+  }
+  return sfString(cleaned);
+}
+
+function normalizeUcpProfileHeader(value: string): string {
+  const trimmed = value.trim().replace(/^"+|"+$/g, "");
+  if (trimmed.toLowerCase().startsWith("profile=")) {
+    return trimmed;
+  }
+  return `profile=${sfString(trimmed)}`;
 }
 
 function normalizeBearerToken(value: string) {
@@ -53,16 +84,19 @@ function normalizeBearerToken(value: string) {
 }
 
 export class AgentBouncerSigner {
-  private readonly privateJwk: Record<string, unknown>;
   private readonly keyId: string;
   private readonly signatureAgent: string;
+  private readonly rawAgentInput: string;
   private readonly expiresInMs: number;
   private readonly tag: string;
+  private readonly label: string;
+  private readonly httpSigAlg: string;
+  private readonly signFn: (data: Uint8Array) => Uint8Array;
 
   constructor(options: AgentBouncerSignerOptions) {
     const keyId = options.keyId ?? (typeof options.privateJwk.kid === "string" ? options.privateJwk.kid : null);
 
-    if (!keyId) {
+    if (!keyId || !keyId.trim()) {
       throw new AgentBouncerError("A signing key ID is required.", {
         code: "missing_signing_key_id",
       });
@@ -74,16 +108,18 @@ export class AgentBouncerSigner {
       });
     }
 
-    this.privateJwk = options.privateJwk;
-    this.keyId = keyId;
+    this.keyId = keyId.trim();
+    sfString(this.keyId);
     this.tag = options.tag?.trim() || "web-bot-auth";
 
-    if (this.tag !== "web-bot-auth") {
-      throw new AgentBouncerError("This SDK supports only the web-bot-auth tag.", {
+    if (!SUPPORTED_SIGNER_TAGS.has(this.tag)) {
+      throw new AgentBouncerError("This SDK supports only the web-bot-auth tag (or ucp-rest-request for UCP).", {
         code: "unsupported_signature_tag",
       });
     }
 
+    this.label = options.label?.trim() || (this.tag === "ucp-rest-request" ? "sig-ucp" : "sig1");
+    this.rawAgentInput = options.signatureAgent.trim();
     this.signatureAgent = normalizeSignatureAgent(options.signatureAgent);
     this.expiresInMs = options.expiresInMs ?? 60_000;
 
@@ -96,6 +132,10 @@ export class AgentBouncerSigner {
         code: "invalid_signature_window",
       });
     }
+
+    const loaded = loadPrivateJwkSigner(options.privateJwk);
+    this.httpSigAlg = loaded.algorithm;
+    this.signFn = loaded.sign;
   }
 
   async sign(options: SignAgentRequestOptions): Promise<Request> {
@@ -114,7 +154,14 @@ export class AgentBouncerSigner {
     headers.delete("signature");
     headers.delete("signature-input");
 
-    headers.set("signature-agent", this.signatureAgent);
+    const isUcp = this.tag === "ucp-rest-request";
+    if (isUcp) {
+      if (!headers.has("ucp-agent")) {
+        headers.set("ucp-agent", normalizeUcpProfileHeader(this.rawAgentInput));
+      }
+    } else {
+      headers.set("signature-agent", this.signatureAgent);
+    }
 
     if (options.accessToken) {
       headers.set("authorization", `Bearer ${normalizeBearerToken(options.accessToken)}`);
@@ -127,45 +174,56 @@ export class AgentBouncerSigner {
       );
     }
 
-    const additionalComponents: string[] = ["@method", "@path", "@query"];
+    const covered: string[] = isUcp
+      ? ["@method", "@path", "@authority", ...(new URL(options.url).search ? ["@query"] : [])]
+      : ["@authority", "signature-agent", "@method", "@path", "@query"];
 
     if (headers.has("content-type")) {
-      additionalComponents.push("content-type");
+      covered.push("content-type");
+    }
+
+    if (isUcp && headers.has("authorization")) {
+      covered.push("authorization");
     }
 
     const methodRequiresDigest = method === "POST" || method === "PUT" || method === "PATCH";
 
     if (body !== null || methodRequiresDigest || headers.has("content-digest")) {
       headers.set("content-digest", createContentDigest(body ?? ""));
-      additionalComponents.push("content-digest");
+      covered.push("content-digest");
     }
 
-    const unsignedRequest = new Request(options.url, {
-      method,
-      headers,
-      body: requestBody,
+    if (isUcp && headers.has("idempotency-key")) {
+      covered.push("idempotency-key");
+    }
+
+    const derived = deriveRfc9421Components(options.url, method);
+    const nowMs = Date.now();
+    const created = Math.floor(nowMs / 1000);
+    const expires = Math.max(created + 1, Math.floor((nowMs + this.expiresInMs) / 1000));
+    const nonce = randomBytes(32).toString("base64url");
+
+    const coveredSerialized = covered.map((c) => sfString(c)).join(" ");
+    const sigParams =
+      `(${coveredSerialized})` +
+      `;created=${created}` +
+      `;keyid=${sfString(this.keyId)}` +
+      `;alg=${sfString(this.httpSigAlg)}` +
+      `;expires=${expires}` +
+      `;nonce=${sfString(nonce)}` +
+      `;tag=${sfString(this.tag)}`;
+
+    const baseLines = covered.map((comp) => {
+      const value = comp.startsWith("@") ? derived[comp]! : headers.get(comp)!.trim();
+      return `${sfString(comp)}: ${value}`;
     });
+    baseLines.push(`"@signature-params": ${sigParams}`);
 
-    const importedSigner = await signerFromJWK(this.privateJwk as JsonWebKey);
+    const rawSig = this.signFn(new TextEncoder().encode(baseLines.join("\n")));
+    const encodedSig = Buffer.from(rawSig).toString("base64");
 
-    const signer = {
-      algorithm: importedSigner.algorithm,
-      keyid: this.keyId,
-      sign: (data: Uint8Array) => importedSigner.sign(data),
-    };
-
-    const now = new Date();
-
-    const fields = await signWebBotRequest(unsignedRequest, {
-      signer,
-      created: now,
-      expires: new Date(now.getTime() + this.expiresInMs),
-      nonce: generateNonce(),
-      additionalComponents,
-    });
-
-    headers.set("signature", fields.signature);
-    headers.set("signature-input", fields.signatureInput);
+    headers.set("signature-input", `${this.label}=${sigParams}`);
+    headers.set("signature", `${this.label}=:${encodedSig}:`);
 
     return new Request(options.url, {
       method,
@@ -183,6 +241,7 @@ export class AgentBouncerSigner {
 
     return this.sign({
       ...options,
+      method: options.method ?? "POST",
       headers,
       body: JSON.stringify(options.json),
     });

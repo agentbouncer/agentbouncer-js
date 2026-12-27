@@ -1,4 +1,5 @@
 //SDK/src/types.ts
+import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
 import type { AccessDecision } from "./policy.js";
 import type { AgentBouncerRateLimitStore } from "./rate-limit.js";
 import type { PolicySnapshotStore } from "./snapshot-store.js";
@@ -24,6 +25,9 @@ export type AgentBouncerOAuthResult = {
   scopes: string[];
   error: string | null;
   clientId?: string | null;
+  acr?: string | null;
+  amr?: string[];
+  authTime?: number | null;
   actor?: {
     sub: string;
     clientId?: string | null;
@@ -34,6 +38,30 @@ export type AgentBouncerOAuthHint = {
   type: "oauth_required";
   requiredScopes: string[];
   registeredIssuers: string[];
+};
+
+export type UcpVerificationOptions = {
+  enabled?: boolean;
+  dynamicKeyDiscovery?: boolean;
+  trustedDomains?: string[];
+  allowOpenDiscovery?: boolean;
+  maxCacheAgeMs?: number;
+};
+
+export type AcpVerificationOptions = {
+  enabled?: boolean;
+  bearerTokens?: string[];
+  supportedApiVersions?: string[];
+  webhookSecret?: string;
+  requireApiVersionHeader?: boolean;
+};
+
+export type UcpDynamicProviderResolver = {
+  isEnabled(): boolean;
+  resolveProvider(
+    profileUrl: string,
+    requiredKid?: string,
+  ): Promise<AgentBouncerPolicyBundle["providers"][number] | null>;
 };
 
 export type AgentBouncerVerificationResult = {
@@ -83,6 +111,7 @@ export type AgentBouncerVerificationResult = {
   request?: {
     method?: string;
     path?: string | null;
+    protocol?: "web-bot-auth" | "google_ucp" | "ucp" | "acp" | "oauth" | null;
     tag?: string | null;
     expectedTag?: string | null;
     action?: string | null;
@@ -131,6 +160,8 @@ export type AgentBouncerClientOptions = {
   bundleIssuer?: string;
   agentKitVerifier?: AgentKitVerifier;
   passportVerifiers?: CustomPassportVerifier[];
+  ucp?: UcpVerificationOptions;
+  acp?: AcpVerificationOptions;
   trustedBundlePublicKeys: Record<string, Record<string, unknown>>;
   snapshotStore?: PolicySnapshotStore;
   syncMode?: "background" | "request";
@@ -198,6 +229,11 @@ export type AgentPassportEvidence = {
 export type AgentKitVerificationContext = {
   url: string;
   method: string;
+  parsedPayload?: Record<string, unknown> | null;
+  address?: string | null;
+  chainId?: string | null;
+  signatureType?: string | null;
+  nonce?: string | null;
 };
 
 export type AgentKitVerifier = (

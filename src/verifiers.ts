@@ -1,7 +1,8 @@
 // SDK/src/verifiers.ts
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import type { JSONWebKeySet } from "jose";
-import type { AgentPassportEvidence, CustomPassportVerifier } from "./types.js";
+import type { AcpVerificationOptions, AgentPassportEvidence, CustomPassportVerifier } from "./types.js";
 
 const SAFE_JWT_ALGORITHMS = [
   "EdDSA",
@@ -13,6 +14,8 @@ const SAFE_JWT_ALGORITHMS = [
   "RS512",
   "PS256",
 ];
+
+const DEFAULT_ACP_VERSIONS = ["2026-04-17", "2026-01-30"];
 
 export type TrustedMtlsOptions = {
   trustedProxyConfirmed: true;
@@ -171,5 +174,262 @@ export function createPaymentPassportVerifier(options: PaymentPassportVerifierOp
     }
 
     return evidences.length > 0 ? evidences : null;
+  };
+}
+
+export function createConstantTimeTokenMatcher(tokens: readonly string[]): (candidate: string | null) => boolean {
+  const digests = tokens
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => createHash("sha256").update(t, "utf8").digest());
+
+  return (candidate: string | null) => {
+    if (!candidate || digests.length === 0) return false;
+    const candDigest = createHash("sha256").update(candidate.trim(), "utf8").digest();
+    let matched = false;
+    for (const d of digests) {
+      if (timingSafeEqual(candDigest, d)) {
+        matched = true;
+      }
+    }
+    return matched;
+  };
+}
+
+/**
+ * Verifies OpenAI / Stripe / Meta Agentic Commerce Protocol (ACP 2026-04-17) requests.
+ * Supports both merchant-issued opaque ACP Bearer tokens and OAuth 2.1 JWTs with `API-Version`.
+ */
+export function createAcpPassportVerifier(options: AcpVerificationOptions = {}): CustomPassportVerifier {
+  const allowedVersions = new Set(options.supportedApiVersions ?? DEFAULT_ACP_VERSIONS);
+  const matchBearer = createConstantTimeTokenMatcher(options.bearerTokens ?? []);
+  const requireVersion = options.requireApiVersionHeader ?? true;
+
+  return async ({ headers, oauth }) => {
+    if (options.enabled === false) return null;
+
+    const apiVersion = headers.get("api-version")?.trim() ?? null;
+    const rawAuth = headers.get("authorization")?.trim() ?? null;
+    const bearerMatch = rawAuth ? /^Bearer[ \t]+([^\s]+)$/i.exec(rawAuth) : null;
+    const bearerToken = bearerMatch?.[1] ?? null;
+    const isMatchedAcpToken = matchBearer(bearerToken);
+
+    if (!apiVersion && !isMatchedAcpToken) {
+      return null;
+    }
+
+    if (apiVersion && !allowedVersions.has(apiVersion)) {
+      return {
+        scheme: "acp",
+        assertionType: "ACP_API_REQUEST",
+        source: "header",
+        status: "invalid",
+        issuer: "acp",
+        subject: null,
+        score: 0,
+        claims: { reason: "unsupported_acp_api_version", apiVersion },
+      };
+    }
+
+    if (requireVersion && !apiVersion) {
+      return {
+        scheme: "acp",
+        assertionType: "ACP_API_REQUEST",
+        source: "header",
+        status: "invalid",
+        issuer: "acp",
+        subject: null,
+        score: 0,
+        claims: { reason: "missing_acp_api_version" },
+      };
+    }
+
+    const rawTimestamp = headers.get("timestamp")?.trim();
+    if (rawTimestamp) {
+      const parsedMs = /^\d+$/.test(rawTimestamp) ? Number(rawTimestamp) * 1000 : Date.parse(rawTimestamp);
+      if (!Number.isFinite(parsedMs) || Math.abs(Date.now() - parsedMs) > 300_000) {
+        return {
+          scheme: "acp",
+          assertionType: "ACP_API_REQUEST",
+          source: "header",
+          status: "invalid",
+          issuer: "acp",
+          subject: null,
+          score: 0,
+          claims: { reason: "acp_timestamp_expired" },
+        };
+      }
+    }
+
+    if (isMatchedAcpToken) {
+      return {
+        scheme: "acp",
+        assertionType: "ACP_MERCHANT_TOKEN",
+        source: "header",
+        status: "verified",
+        issuer: "acp",
+        subject: "acp-platform-client",
+        score: 92,
+        claims: { apiVersion: apiVersion ?? "2026-04-17", idempotencyKey: headers.get("idempotency-key") },
+      };
+    }
+
+    if (oauth.authenticated) {
+      return {
+        scheme: "acp",
+        assertionType: "ACP_OAUTH_DELEGATED",
+        source: "oauth",
+        status: "verified",
+        issuer: oauth.issuer ?? "acp",
+        subject: oauth.clientId ?? oauth.sub,
+        humanId: oauth.sub,
+        score: 90,
+        claims: { apiVersion: apiVersion ?? "2026-04-17" },
+      };
+    }
+
+    if (bearerToken && (options.bearerTokens?.length ?? 0) > 0 && bearerToken.split(".").length !== 3) {
+      return {
+        scheme: "acp",
+        assertionType: "ACP_API_REQUEST",
+        source: "header",
+        status: "invalid",
+        issuer: "acp",
+        subject: null,
+        score: 0,
+        claims: { reason: "invalid_acp_bearer_token" },
+      };
+    }
+
+    return {
+      scheme: "acp",
+      assertionType: "ACP_API_REQUEST",
+      source: "header",
+      status: "presented",
+      issuer: "acp",
+      subject: null,
+      score: null,
+      claims: { apiVersion },
+    };
+  };
+}
+export type WorldAgentKitSdkLike = {
+  parseAgentkitHeader: (header: string) => Record<string, unknown>;
+  validateAgentkitMessage: (
+    payload: any,
+    resourceUri: string,
+    options?: any,
+  ) => Promise<boolean | { valid: boolean; error?: string }> | boolean | { valid: boolean; error?: string };
+  verifyAgentkitSignature: (
+    payload: any,
+    options?: any,
+  ) => Promise<boolean | { valid: boolean; error?: string }>;
+  createAgentBookVerifier?: (options?: any) => {
+    lookupHuman: (address: string, chainId?: string) => Promise<string | null | undefined>;
+  };
+};
+
+export type WorldAgentKitAdapterOptions = {
+  agentBookVerifier?: {
+    lookupHuman: (address: string, chainId?: string) => Promise<string | null | undefined>;
+  };
+  agentBookOptions?: Record<string, unknown>;
+  signatureVerifyOptions?: Record<string, unknown>;
+  requireHumanRegistration?: boolean;
+  replayStore?: {
+    consume(digest: string, expiresAt: Date): Promise<boolean>;
+  };
+  challengeMaxAgeMs?: number;
+};
+
+/**
+ * Wraps the official `@worldcoin/agentkit` (>= 0.2.1) package into an `AgentKitVerifier`
+ * with CAIP-122 validation, EIP-191 / EIP-1271 smart wallet verification, chain-agnostic AgentBook lookup,
+ * and optional nonce replay protection.
+ */
+export function createWorldAgentKitVerifier(
+  sdk: WorldAgentKitSdkLike,
+  options: WorldAgentKitAdapterOptions = {},
+): import("./types.js").AgentKitVerifier {
+  const agentBook =
+    options.agentBookVerifier ??
+    (sdk.createAgentBookVerifier ? sdk.createAgentBookVerifier(options.agentBookOptions) : null);
+  const requireHuman = options.requireHumanRegistration ?? true;
+  const maxAgeMs = options.challengeMaxAgeMs ?? 300_000;
+
+  return async (headerValue, context) => {
+    try {
+      const payload = sdk.parseAgentkitHeader(headerValue);
+      const address = typeof payload.address === "string" ? payload.address : null;
+      const chainId =
+        typeof payload.chainId === "string" || typeof payload.chainId === "number"
+          ? String(payload.chainId)
+          : null;
+      const nonce = typeof payload.nonce === "string" ? payload.nonce : null;
+
+      const msgRes = await sdk.validateAgentkitMessage(payload, context.url, { maxAgeMs });
+      if (msgRes === false || (typeof msgRes === "object" && msgRes !== null && !msgRes.valid)) {
+        return {
+          verified: false,
+          walletAddress: address,
+          chainId,
+          reason: typeof msgRes === "object" && msgRes?.error ? msgRes.error : "invalid_agentkit_message",
+        };
+      }
+
+      const sigRes = await sdk.verifyAgentkitSignature(payload, options.signatureVerifyOptions);
+      if (sigRes === false || (typeof sigRes === "object" && sigRes !== null && !sigRes.valid)) {
+        return {
+          verified: false,
+          walletAddress: address,
+          chainId,
+          reason: typeof sigRes === "object" && sigRes?.error ? sigRes.error : "invalid_agentkit_signature",
+        };
+      }
+
+      if (options.replayStore && address && nonce) {
+        const digest = createHash("sha256")
+          .update(`world-agentkit:${address.toLowerCase()}:${nonce}`, "utf8")
+          .digest("hex");
+        const fresh = await options.replayStore.consume(digest, new Date(Date.now() + maxAgeMs + 30_000));
+        if (!fresh) {
+          return {
+            verified: false,
+            walletAddress: address,
+            chainId,
+            reason: "agentkit_nonce_replayed",
+          };
+        }
+      }
+
+      let humanId: string | null = null;
+      if (agentBook && address) {
+        const resolved = await agentBook.lookupHuman(address, chainId ?? undefined);
+        humanId = typeof resolved === "string" && resolved.trim() ? resolved.trim() : null;
+      }
+
+      if (requireHuman && !humanId) {
+        return {
+          verified: false,
+          walletAddress: address,
+          chainId,
+          reason: "agent_not_registered_in_agentbook",
+        };
+      }
+
+      return {
+        verified: true,
+        walletAddress: address,
+        chainId,
+        humanId,
+      };
+    } catch {
+      return {
+        verified: false,
+        walletAddress: context.address ?? null,
+        chainId: context.chainId ?? null,
+        reason: "agentkit_verification_failed",
+      };
+    }
   };
 }

@@ -1,18 +1,20 @@
 //SDK/src/http-signature.ts
 import { createHash } from "node:crypto";
-import { isInnerList, parseDictionary } from "structured-headers";
-import { verify } from "web-bot-auth";
-import { verifierFromJWK } from "web-bot-auth/crypto";
-
 import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
 import { canonicalSignatureAgent } from "./contracts.js";
+import { deriveRfc9421Components, loadPublicJwkVerifier, sfString } from "./jwk-crypto.js";
 import type { AgentBouncerReplayStore } from "./replay-store.js";
-import type { VerifyPayloadOptions } from "./types.js";
+import type { UcpDynamicProviderResolver, VerifyPayloadOptions } from "./types.js";
+import { canonicalUcpOrigin, isGoogleUcpHost, parseUcpAgentHeader } from "./ucp-resolver.js";
 
 const MAX_WINDOW_SECONDS = 300;
 const CLOCK_SKEW_SECONDS = 30;
+const MAX_CANDIDATE_SIGNATURES = 5;
 
-const SUPPORTED_TAGS = new Set(["web-bot-auth"]);
+const SUPPORTED_WBA_TAGS = new Set(["web-bot-auth"]);
+const SUPPORTED_UCP_TAGS = new Set(["ucp-rest-request", "ucp", "ucp-webhook", "ucp-order-webhook"]);
+const WELL_KNOWN_DIRECTORY_SUFFIX = "/.well-known/http-message-signatures-directory";
+const WELL_KNOWN_UCP_SUFFIXES = ["/.well-known/ucp.json", "/.well-known/ucp"];
 
 export type HttpSignatureResult =
   | {
@@ -29,9 +31,11 @@ export type HttpSignatureResult =
     }
   | {
       status: "valid";
+      protocol: "web-bot-auth" | "google_ucp" | "ucp";
       provider: AgentBouncerPolicyBundle["providers"][number] | null;
       projectKey: AgentBouncerPolicyBundle["projectKeys"][number] | null;
       signatureAgent: string;
+      ucpProfileUrl?: string | null;
       keyid: string;
       tag: string;
       contentDigest: string | null;
@@ -40,21 +44,27 @@ export type HttpSignatureResult =
       expires: number;
     };
 
-const WELL_KNOWN_DIRECTORY_SUFFIX = "/.well-known/http-message-signatures-directory";
-
-function normalizeSignatureAgent(value: string | null) {
+function normalizeSignatureAgent(value: string | null): string | null {
   if (!value) return null;
 
   let raw = value.trim();
-  const dictMatch = /^[a-zA-Z0-9_-]+=\s*("[^"]+")(?:\s*;.*)?$/.exec(raw);
+  const dictMatch = /^[a-zA-Z0-9_.*-]+=\s*("[^"]+")(?:\s*;.*)?$/.exec(raw);
   if (dictMatch?.[1]) {
     raw = dictMatch[1];
   }
 
   try {
     let canonical = canonicalSignatureAgent(raw);
-    if (canonical.toLowerCase().endsWith(WELL_KNOWN_DIRECTORY_SUFFIX)) {
+    const lower = canonical.toLowerCase();
+    if (lower.endsWith(WELL_KNOWN_DIRECTORY_SUFFIX)) {
       canonical = canonical.slice(0, -WELL_KNOWN_DIRECTORY_SUFFIX.length) || canonical;
+    } else {
+      for (const suffix of WELL_KNOWN_UCP_SUFFIXES) {
+        if (lower.endsWith(suffix)) {
+          canonical = canonical.slice(0, -suffix.length) || canonical;
+          break;
+        }
+      }
     }
 
     const parsed = new URL(canonical);
@@ -68,93 +78,235 @@ function normalizeSignatureAgent(value: string | null) {
   }
 }
 
-function getHeader(headers: Headers, name: string) {
-  return headers.get(name);
+function splitTopLevelDictionaryMembers(rawHeader: string): string[] {
+  const members: string[] = [];
+  let inQuotes = false;
+  let escaped = false;
+  let parenDepth = 0;
+  let start = 0;
+
+  for (let i = 0; i < rawHeader.length; i += 1) {
+    const ch = rawHeader[i]!;
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    } else if (ch === "," && parenDepth === 0) {
+      const slice = rawHeader.slice(start, i).trim();
+      if (slice) members.push(slice);
+      start = i + 1;
+    }
+  }
+
+  const tail = rawHeader.slice(start).trim();
+  if (tail) members.push(tail);
+  return members;
 }
 
-function parseSignatureInput(input: string | null) {
-  const invalid = {
-    valid: false,
-    keyid: null as string | null,
-    tag: null as string | null,
-    created: null as number | null,
-    expires: null as number | null,
-    covered: [] as string[],
-  };
+function parseSfQuoted(s: string, startIdx: number): { value: string; nextIdx: number } | null {
+  if (startIdx >= s.length || s[startIdx] !== '"') return null;
+  let idx = startIdx + 1;
+  let out = "";
 
-  if (!input) {
-    return invalid;
+  while (idx < s.length) {
+    const ch = s[idx]!;
+    if (ch === "\\") {
+      idx += 1;
+      const next = s[idx];
+      if (next !== '"' && next !== "\\") return null;
+      out += next;
+      idx += 1;
+    } else if (ch === '"') {
+      return { value: out, nextIdx: idx + 1 };
+    } else {
+      const code = ch.charCodeAt(0);
+      if (code < 0x20 || code > 0x7e) return null;
+      out += ch;
+      idx += 1;
+    }
   }
 
-  try {
-    const dictionary = parseDictionary(input);
+  return null;
+}
 
-    if (dictionary.size !== 1) {
-      return invalid;
+type ParsedSignatureEntry = {
+  label: string;
+  keyid: string;
+  tag: string | null;
+  alg: string | null;
+  created: number;
+  expires: number | null;
+  components: Array<{ name: string; dictKey: string | null }>;
+  covered: string[];
+  canonicalSigParams: string;
+};
+
+function parseSingleSignatureInputMember(rawMember: string): ParsedSignatureEntry | null {
+  const trimmed = rawMember.trim();
+  const labelMatch = /^([a-z_*][a-z0-9_.*-]*)\s*=\s*\(/.exec(trimmed);
+  if (!labelMatch?.[1]) return null;
+
+  const sigLabel = labelMatch[1];
+  const eqIdx = trimmed.indexOf("=");
+  let pos = eqIdx + 1;
+  while (pos < trimmed.length && (trimmed[pos] === " " || trimmed[pos] === "\t")) pos += 1;
+  if (trimmed[pos] !== "(") return null;
+  pos += 1;
+
+  const components: Array<{ name: string; dictKey: string | null }> = [];
+  const seenNames = new Set<string>();
+  let closedList = false;
+
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && (trimmed[pos] === " " || trimmed[pos] === "\t")) pos += 1;
+    if (trimmed[pos] === ")") {
+      pos += 1;
+      closedList = true;
+      break;
     }
 
-    const firstPair = dictionary.entries().next().value;
-    if (!firstPair) {
-      return invalid;
-    }
+    const parsedComp = parseSfQuoted(trimmed, pos);
+    if (!parsedComp || !parsedComp.value || seenNames.has(parsedComp.value)) return null;
+    const compName = parsedComp.value;
+    pos = parsedComp.nextIdx;
 
-    const [sigLabel, entry] = firstPair;
-
-    if (!entry || !isInnerList(entry)) {
-      return invalid;
-    }
-
-    const [components, parameters] = entry;
-
-    const keyid = parameters.get("keyid");
-    const tag = parameters.get("tag");
-    const created = parameters.get("created");
-    const expires = parameters.get("expires");
-
-    if (
-      typeof keyid !== "string" ||
-      keyid.length === 0 ||
-      typeof tag !== "string" ||
-      typeof created !== "number" ||
-      typeof expires !== "number" ||
-      !Number.isSafeInteger(created) ||
-      !Number.isSafeInteger(expires) ||
-      created < 0 ||
-      expires <= created
-    ) {
-      return invalid;
-    }
-
-    const covered: string[] = [];
-
-    for (const [name, componentParameters] of components) {
-      const isAllowedDictKeyParam =
-        name === "signature-agent" &&
-        componentParameters.size === 1 &&
-        componentParameters.get("key") === sigLabel;
-
-      if (
-        typeof name !== "string" ||
-        (componentParameters.size !== 0 && !isAllowedDictKeyParam) ||
-        covered.includes(name)
-      ) {
-        return invalid;
+    let dictKey: string | null = null;
+    if (trimmed[pos] === ";") {
+      pos += 1;
+      if (!trimmed.startsWith("key=", pos) || (compName !== "signature-agent" && compName !== "ucp-agent")) {
+        return null;
       }
-
-      covered.push(name);
+      pos += 4;
+      const parsedKey = parseSfQuoted(trimmed, pos);
+      if (!parsedKey || !parsedKey.value) return null;
+      if (compName === "signature-agent" && parsedKey.value !== sigLabel) return null;
+      dictKey = parsedKey.value;
+      pos = parsedKey.nextIdx;
     }
 
-    return {
-      valid: true,
-      keyid,
-      tag,
-      created,
-      expires,
-      covered,
-    };
-  } catch {
-    return invalid;
+    if (pos < trimmed.length && trimmed[pos] !== " " && trimmed[pos] !== "\t" && trimmed[pos] !== ")") {
+      return null;
+    }
+
+    seenNames.add(compName);
+    components.push({ name: compName, dictKey });
   }
+
+  if (!closedList) return null;
+
+  const paramsOrdered: Array<{ key: string; val: string | number }> = [];
+  const paramsMap = new Map<string, string | number>();
+
+  while (pos < trimmed.length) {
+    while (pos < trimmed.length && (trimmed[pos] === " " || trimmed[pos] === "\t")) pos += 1;
+    if (pos >= trimmed.length) break;
+    if (trimmed[pos] !== ";") return null;
+    pos += 1;
+    while (pos < trimmed.length && (trimmed[pos] === " " || trimmed[pos] === "\t")) pos += 1;
+
+    const keyStart = pos;
+    while (pos < trimmed.length && /[a-z0-9_.*-]/.test(trimmed[pos]!)) pos += 1;
+    const pkey = trimmed.slice(keyStart, pos);
+    if (!pkey || paramsMap.has(pkey) || trimmed[pos] !== "=") return null;
+    pos += 1;
+
+    if (pos >= trimmed.length) return null;
+    let pval: string | number;
+    if (trimmed[pos] === '"') {
+      const pStr = parseSfQuoted(trimmed, pos);
+      if (!pStr) return null;
+      pval = pStr.value;
+      pos = pStr.nextIdx;
+    } else {
+      const intStart = pos;
+      if (trimmed[pos] === "-") pos += 1;
+      while (pos < trimmed.length && /\d/.test(trimmed[pos]!)) pos += 1;
+      const numTxt = trimmed.slice(intStart, pos);
+      if (!numTxt || numTxt === "-") return null;
+      pval = Number(numTxt);
+      if (!Number.isSafeInteger(pval)) return null;
+    }
+
+    paramsMap.set(pkey, pval);
+    paramsOrdered.push({ key: pkey, val: pval });
+  }
+
+  const keyid = paramsMap.get("keyid");
+  const rawTag = paramsMap.get("tag");
+  const rawAlg = paramsMap.get("alg");
+  const created = paramsMap.get("created");
+  const rawExpires = paramsMap.get("expires");
+
+  if (
+    typeof keyid !== "string" ||
+    !keyid ||
+    (rawTag !== undefined && typeof rawTag !== "string") ||
+    typeof created !== "number" ||
+    created < 0 ||
+    (rawExpires !== undefined && (typeof rawExpires !== "number" || rawExpires <= created))
+  ) {
+    return null;
+  }
+
+  const compTokens = components.map(({ name, dictKey }) =>
+    dictKey !== null ? `${sfString(name)};key=${sfString(dictKey)}` : sfString(name),
+  );
+  const paramTokens = paramsOrdered.map(
+    ({ key, val }) => `;${key}=${typeof val === "string" ? sfString(val) : String(val)}`,
+  );
+
+  return {
+    label: sigLabel,
+    keyid,
+    tag: typeof rawTag === "string" ? rawTag : null,
+    alg: typeof rawAlg === "string" ? rawAlg : null,
+    created,
+    expires: typeof rawExpires === "number" ? rawExpires : null,
+    components,
+    covered: components.map((c) => c.name),
+    canonicalSigParams: `(${compTokens.join(" ")})${paramTokens.join("")}`,
+  };
+}
+
+function parseSignatureBytesDictionary(rawSignature: string): Map<string, Uint8Array> {
+  const result = new Map<string, Uint8Array>();
+  for (const member of splitTopLevelDictionaryMembers(rawSignature).slice(0, MAX_CANDIDATE_SIGNATURES)) {
+    const m = /^([a-z_*][a-z0-9_.*-]*)\s*=\s*:([A-Za-z0-9+/=]+):\s*$/.exec(member);
+    if (!m?.[1] || !m[2]) continue;
+    try {
+      const b64 = m[2];
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length > 0 && buf.toString("base64") === b64) {
+        result.set(m[1], new Uint8Array(buf));
+      }
+    } catch {
+      continue;
+    }
+  }
+  return result;
+}
+
+function extractDictStringMember(rawHeader: string, memberKey: string): string | null {
+  for (const part of splitTopLevelDictionaryMembers(rawHeader)) {
+    const m = /^([a-zA-Z0-9_.*-]+)=\s*("(?:[^"\\]|\\.)*")(?:\s*;.*)?$/.exec(part);
+    if (m?.[1] === memberKey && m[2]) {
+      return m[2];
+    }
+  }
+  return null;
 }
 
 function signatureDigest(principalId: string, signatureBytes: Uint8Array) {
@@ -165,43 +317,178 @@ export async function verifyHttpSignature(params: {
   bundle: AgentBouncerPolicyBundle;
   payload: VerifyPayloadOptions;
   replayStore: AgentBouncerReplayStore;
+  ucpResolver?: UcpDynamicProviderResolver;
 }): Promise<HttpSignatureResult> {
-  const { bundle, payload, replayStore } = params;
+  const { bundle, payload, replayStore, ucpResolver } = params;
 
   const headers = new Headers(payload.headers);
+  const signature = payload.signature ?? headers.get("signature");
+  const signatureInput = payload.signatureInput ?? headers.get("signature-input");
+  const rawSignatureAgent = payload.signatureAgent ?? headers.get("signature-agent");
+  const rawUcpAgent = headers.get("ucp-agent");
 
-  const signature = payload.signature ?? getHeader(headers, "signature");
-  const signatureInput = payload.signatureInput ?? getHeader(headers, "signature-input");
-  const rawSignatureAgent = payload.signatureAgent ?? getHeader(headers, "signature-agent");
-  const signatureAgent = normalizeSignatureAgent(rawSignatureAgent);
+  const wbaAgent = normalizeSignatureAgent(rawSignatureAgent);
+  const ucpProfileUrl = parseUcpAgentHeader(rawUcpAgent);
+  const ucpOrigin = ucpProfileUrl ? canonicalUcpOrigin(ucpProfileUrl) : null;
+  const ucpNormalizedAgent = ucpProfileUrl ? normalizeSignatureAgent(ucpProfileUrl) : null;
+
   const method = (payload.method ?? "GET").toUpperCase();
-  const targetUrl = new URL(payload.url);
 
-  const { valid: signatureInputValid, keyid, tag, created, expires, covered } = parseSignatureInput(signatureInput);
+  if (!signature && !signatureInput) {
+    return { status: "absent" };
+  }
+
+  if (!signature || !signatureInput) {
+    return {
+      status: "invalid",
+      reason: "incomplete_signature",
+      detail: "Both Signature and Signature-Input are required.",
+      checks: { signature: "invalid" },
+      signatureAgent: wbaAgent ?? ucpOrigin,
+      keyid: null,
+      tag: null,
+    };
+  }
+
+  const inputMembers = splitTopLevelDictionaryMembers(signatureInput).slice(0, MAX_CANDIDATE_SIGNATURES);
+  const parsedEntries: ParsedSignatureEntry[] = [];
+  for (const member of inputMembers) {
+    const parsed = parseSingleSignatureInputMember(member);
+    if (parsed) parsedEntries.push(parsed);
+  }
+
+  if (parsedEntries.length === 0 || parsedEntries.length !== inputMembers.length) {
+    return {
+      status: "invalid",
+      reason: "malformed_signature_input",
+      detail: "Signature-Input does not match the supported signature profile.",
+      checks: {
+        signature: "invalid",
+        timestamp: "invalid",
+        replay: "unknown",
+        provider: "unknown",
+        projectKey: "unknown",
+        policy: "blocked",
+      },
+      signatureAgent: wbaAgent ?? ucpOrigin,
+      keyid: null,
+      tag: null,
+    };
+  }
+
+  const sigBytesMap = parseSignatureBytesDictionary(signature);
+
+  // Prioritize entries matching expectedTag or UCP when UCP-Agent is present
+  const orderedEntries = [...parsedEntries].sort((a, b) => {
+    if (payload.expectedTag) {
+      const aExp = a.tag === payload.expectedTag ? 1 : 0;
+      const bExp = b.tag === payload.expectedTag ? 1 : 0;
+      if (aExp !== bExp) return bExp - aExp;
+    }
+    if (ucpProfileUrl) {
+      const aUcp = a.label === "sig-ucp" || (a.tag !== null && SUPPORTED_UCP_TAGS.has(a.tag)) ? 1 : 0;
+      const bUcp = b.label === "sig-ucp" || (b.tag !== null && SUPPORTED_UCP_TAGS.has(b.tag)) ? 1 : 0;
+      if (aUcp !== bUcp) return bUcp - aUcp;
+    }
+    return 0;
+  });
+
+  let lastFailure: HttpSignatureResult | null = null;
+
+  for (const entry of orderedEntries) {
+    const outcome = await verifySingleEntry({
+      entry,
+      sigBytes: sigBytesMap.get(entry.label) ?? null,
+      bundle,
+      payload,
+      headers,
+      method,
+      wbaAgent,
+      ucpProfileUrl,
+      ucpOrigin,
+      ucpNormalizedAgent,
+      replayStore,
+      ucpResolver,
+    });
+
+    if (outcome.status === "valid") {
+      return outcome;
+    }
+    lastFailure = outcome;
+  }
+
+  return (
+    lastFailure ?? {
+      status: "invalid",
+      reason: "bad_signature",
+      detail: "Signature verification failed.",
+      checks: { signature: "invalid", policy: "blocked" },
+    }
+  );
+}
+
+async function verifySingleEntry(params: {
+  entry: ParsedSignatureEntry;
+  sigBytes: Uint8Array | null;
+  bundle: AgentBouncerPolicyBundle;
+  payload: VerifyPayloadOptions;
+  headers: Headers;
+  method: string;
+  wbaAgent: string | null;
+  ucpProfileUrl: string | null;
+  ucpOrigin: string | null;
+  ucpNormalizedAgent: string | null;
+  replayStore: AgentBouncerReplayStore;
+  ucpResolver?: UcpDynamicProviderResolver;
+}): Promise<HttpSignatureResult> {
+  const {
+    entry,
+    sigBytes,
+    bundle,
+    payload,
+    headers,
+    method,
+    wbaAgent,
+    ucpProfileUrl,
+    ucpOrigin,
+    ucpNormalizedAgent,
+    replayStore,
+    ucpResolver,
+  } = params;
+
+  const { keyid, created, covered } = entry;
+  const isUcpCandidate =
+    Boolean(ucpProfileUrl) &&
+    (entry.label === "sig-ucp" ||
+      (entry.tag !== null && SUPPORTED_UCP_TAGS.has(entry.tag)) ||
+      (entry.tag === null && !wbaAgent));
+
+  const effectiveAgent = isUcpCandidate ? (ucpOrigin ?? ucpNormalizedAgent) : (wbaAgent ?? ucpOrigin);
+  const effectiveTag = entry.tag ?? (isUcpCandidate ? "ucp-rest-request" : null);
 
   const failure = (reason: string, detail: string, checks: Record<string, string>): HttpSignatureResult => ({
     status: "invalid",
     reason,
     detail,
     checks,
-    signatureAgent,
+    signatureAgent: effectiveAgent,
     keyid,
-    tag,
+    tag: effectiveTag,
   });
 
-  if (!signature && !signatureInput) {
-    return {
-      status: "absent",
-    };
-  }
-
-  if (!signature || !signatureInput) {
-    return failure("incomplete_signature", "Both Signature and Signature-Input are required.", {
+  if (!effectiveAgent) {
+    return failure("signature_agent_required", "Signature-Agent or UCP-Agent header is required.", {
       signature: "invalid",
+      timestamp: "unknown",
+      replay: "unknown",
+      provider: "unknown",
+      projectKey: "unknown",
+      policy: "blocked",
     });
   }
 
-  if (!signatureInputValid) {
+  // Web Bot Auth strictly requires `expires`; UCP allows `created` alone (with 300s max age window)
+  if (!isUcpCandidate && entry.expires === null) {
     return failure("malformed_signature_input", "Signature-Input does not match the supported signature profile.", {
       signature: "invalid",
       timestamp: "invalid",
@@ -212,37 +499,7 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  if (!signatureAgent) {
-    return failure("signature_agent_required", "Signature-Agent header is required.", {
-      signature: "invalid",
-      timestamp: "unknown",
-      replay: "unknown",
-      provider: "unknown",
-      projectKey: "unknown",
-      policy: "blocked",
-    });
-  }
-
-  if (!keyid) {
-    return failure("no_keyid", "Signature-Input has no keyid.", {
-      signature: "invalid",
-      timestamp: "unknown",
-      replay: "unknown",
-      provider: "unknown",
-      policy: "blocked",
-    });
-  }
-
-  if (created === null || expires === null) {
-    return failure("signature_time_required", "Signature-Input must contain created and expires.", {
-      signature: "invalid",
-      timestamp: "missing",
-      replay: "unknown",
-      provider: "unknown",
-      policy: "blocked",
-    });
-  }
-
+  const expires = entry.expires ?? created + MAX_WINDOW_SECONDS;
   const nowSeconds = Math.floor(Date.now() / 1000);
 
   if (created > nowSeconds + CLOCK_SKEW_SECONDS) {
@@ -275,28 +532,52 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  const projectKey =
-    bundle.projectKeys.find(
-      (candidate) =>
-        candidate.kid === keyid && normalizeSignatureAgent(candidate.signatureAgent) === signatureAgent,
-    ) ?? null;
+  const projectKey = !isUcpCandidate
+    ? (bundle.projectKeys.find(
+        (candidate) =>
+          candidate.kid === keyid && normalizeSignatureAgent(candidate.signatureAgent) === wbaAgent,
+      ) ?? null)
+    : null;
 
   let provider: AgentBouncerPolicyBundle["providers"][number] | null = null;
   let providerKey: AgentBouncerPolicyBundle["providers"][number]["keys"][number] | null = null;
 
-  if (!projectKey && signatureAgent) {
+  if (!projectKey) {
+    const candidateAgents = new Set<string>();
+    if (isUcpCandidate) {
+      if (ucpOrigin) candidateAgents.add(ucpOrigin);
+      if (ucpNormalizedAgent) candidateAgents.add(ucpNormalizedAgent);
+    } else if (wbaAgent) {
+      candidateAgents.add(wbaAgent);
+    }
+
     provider =
-      bundle.providers.find(
-        (candidate) =>
-          normalizeSignatureAgent(candidate.signatureAgent) === signatureAgent &&
-          candidate.keys.some((key) => key.kid === keyid),
-      ) ?? null;
+      bundle.providers.find((cand) => {
+        const normCand = normalizeSignatureAgent(cand.signatureAgent);
+        const candOrigin = normCand ? canonicalUcpOrigin(normCand) : null;
+        const agentMatches =
+          (normCand !== null && candidateAgents.has(normCand)) ||
+          (isUcpCandidate && candOrigin !== null && candidateAgents.has(candOrigin));
+        return agentMatches && cand.keys.some((k) => k.kid === keyid);
+      }) ?? null;
 
     providerKey = provider?.keys.find((key) => key.kid === keyid) ?? null;
+
+    // Dynamic UCP-Agent fallback (for Google ucp.goog or allowlisted UCP profiles)
+    if (!providerKey && isUcpCandidate && ucpProfileUrl && ucpResolver?.isEnabled()) {
+      const resolvedUcpProvider = await ucpResolver.resolveProvider(ucpProfileUrl, keyid);
+      const matchedKey = resolvedUcpProvider?.keys.find((k) => k.kid === keyid) ?? null;
+      if (resolvedUcpProvider && matchedKey) {
+        provider = resolvedUcpProvider;
+        providerKey = matchedKey;
+      }
+    }
   }
 
   if (!projectKey && !providerKey) {
-    const mismatchedProjectKey = bundle.projectKeys.find((candidate) => candidate.kid === keyid) ?? null;
+    const mismatchedProjectKey = !isUcpCandidate
+      ? (bundle.projectKeys.find((candidate) => candidate.kid === keyid) ?? null)
+      : null;
     if (mismatchedProjectKey) {
       return failure(
         "signature_agent_mismatch",
@@ -349,55 +630,61 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  const resolvedJwk = projectKey ? projectKey.publicJwk : providerKey!.jwk;
+  if (!sigBytes) {
+    return failure("bad_signature", "Signature verification failed.", {
+      signature: "invalid",
+      timestamp: "valid",
+      replay: "unknown",
+      provider: provider ? "known" : "unknown",
+      projectKey: projectKey ? "known" : "unknown",
+      policy: "blocked",
+    });
+  }
 
-  let authenticatedSignature: Uint8Array;
-  let replayPrincipalId: string;
+  const resolvedJwk = (projectKey ? projectKey.publicJwk : providerKey!.jwk) as Record<string, unknown>;
 
   try {
-    const verificationHeaders = new Headers(headers);
-
-    verificationHeaders.set("signature", signature);
-    verificationHeaders.set("signature-input", signatureInput);
-
-    if (rawSignatureAgent) {
-      verificationHeaders.set("signature-agent", rawSignatureAgent);
-    }
-
+    const verifyHeaders = new Headers(headers);
     if (payload.bodyDigest) {
-      verificationHeaders.set("content-digest", payload.bodyDigest);
+      verifyHeaders.set("content-digest", payload.bodyDigest);
+    }
+    if (payload.signatureAgent && !verifyHeaders.has("signature-agent")) {
+      verifyHeaders.set("signature-agent", payload.signatureAgent);
     }
 
-    const request = new Request(targetUrl, {
-      method,
-      headers: verificationHeaders,
-    });
+    const derived = deriveRfc9421Components(payload.url, method);
+    const baseLines: string[] = [];
 
-    const importedVerifier = await verifierFromJWK(resolvedJwk as JsonWebKey);
-
-    const localVerifier = {
-      algorithm: importedVerifier.algorithm,
-      keyid,
-      verify: (data: Uint8Array, signatureBytes: Uint8Array) => importedVerifier.verify(data, signatureBytes),
-    };
-
-    const authenticated = await verify(request, {
-      resolver: (candidate) => {
-        if (
-          candidate.keyid !== keyid ||
-          (candidate.algorithm !== undefined && candidate.algorithm !== importedVerifier.algorithm)
-        ) {
-          throw new Error("signature_key_mismatch");
+    for (const { name, dictKey } of entry.components) {
+      if (name.startsWith("@")) {
+        const derivedVal = derived[name];
+        if (derivedVal === undefined) {
+          throw new Error("unsupported_derived_component");
         }
+        baseLines.push(`${sfString(name)}: ${derivedVal}`);
+      } else if (dictKey !== null) {
+        const rawHdr = verifyHeaders.get(name);
+        const memberVal = rawHdr ? extractDictStringMember(rawHdr, dictKey) : null;
+        if (!memberVal) {
+          throw new Error("missing_dict_member");
+        }
+        baseLines.push(`${sfString(name)};key=${sfString(dictKey)}: ${memberVal}`);
+      } else {
+        const rawHdr = verifyHeaders.get(name);
+        if (rawHdr === null) {
+          throw new Error("missing_covered_header");
+        }
+        baseLines.push(`${sfString(name)}: ${rawHdr.replace(/^[ \t]+|[ \t]+$/g, "")}`);
+      }
+    }
 
-        return localVerifier;
-      },
-      maxAge: MAX_WINDOW_SECONDS,
-      clockSkew: CLOCK_SKEW_SECONDS,
-    });
+    baseLines.push(`"@signature-params": ${entry.canonicalSigParams}`);
+    const sigBaseBytes = new TextEncoder().encode(baseLines.join("\n"));
 
-    authenticatedSignature = authenticated.signature;
-    replayPrincipalId = `jwk:${importedVerifier.keyid ?? keyid}`;
+    const verifier = loadPublicJwkVerifier(resolvedJwk, entry.alg);
+    if (!verifier.verify(sigBaseBytes, sigBytes)) {
+      throw new Error("crypto_mismatch");
+    }
   } catch {
     return failure("bad_signature", "Signature verification failed.", {
       signature: "invalid",
@@ -410,9 +697,10 @@ export async function verifyHttpSignature(params: {
   }
 
   const methodHasBody = method === "POST" || method === "PUT" || method === "PATCH";
-  const requiresComputedBodyDigest = projectKey
-    ? methodHasBody || payload.bodyPresent === true || headers.has("content-digest") || covered.includes("content-digest")
-    : headers.has("content-digest") || covered.includes("content-digest");
+  const requiresComputedBodyDigest =
+    projectKey || isUcpCandidate
+      ? methodHasBody || payload.bodyPresent === true || headers.has("content-digest") || covered.includes("content-digest")
+      : headers.has("content-digest") || covered.includes("content-digest");
 
   if (requiresComputedBodyDigest && !payload.bodyDigest) {
     return failure("body_digest_required", "A digest computed from the actual request body is required.", {
@@ -435,14 +723,20 @@ export async function verifyHttpSignature(params: {
         ...(headers.has("content-type") ? ["content-type"] : []),
         ...(requiresComputedBodyDigest ? ["content-digest"] : []),
       ]
-    : [
-        "@authority",
-        "signature-agent",
-        ...(requiresComputedBodyDigest ? ["content-digest"] : []),
-      ];
+    : isUcpCandidate
+      ? [
+          "@method",
+          "@authority",
+          "@path",
+          ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+        ]
+      : [
+          "@authority",
+          "signature-agent",
+          ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+        ];
 
   const missingComponents = requiredComponents.filter((component) => !covered.includes(component));
-
   if (missingComponents.length > 0) {
     return failure("weak_signature_profile", `Signature does not cover: ${missingComponents.join(", ")}`, {
       signature: "valid",
@@ -454,7 +748,11 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  if (!tag || !SUPPORTED_TAGS.has(tag)) {
+  const tagAllowed = isUcpCandidate
+    ? effectiveTag !== null && (SUPPORTED_UCP_TAGS.has(effectiveTag) || SUPPORTED_WBA_TAGS.has(effectiveTag))
+    : effectiveTag !== null && SUPPORTED_WBA_TAGS.has(effectiveTag);
+
+  if (!tagAllowed || !effectiveTag) {
     return failure("unsupported_tag", "Signature tag is missing or unsupported.", {
       signature: "valid",
       timestamp: "valid",
@@ -465,7 +763,7 @@ export async function verifyHttpSignature(params: {
     });
   }
 
-  if (payload.expectedTag && tag !== payload.expectedTag) {
+  if (payload.expectedTag && effectiveTag !== payload.expectedTag) {
     return failure("tag_mismatch", "Signature tag does not match expectedTag.", {
       signature: "valid",
       timestamp: "valid",
@@ -477,7 +775,7 @@ export async function verifyHttpSignature(params: {
   }
 
   const replayAccepted = await replayStore.consume(
-    signatureDigest(replayPrincipalId, authenticatedSignature),
+    signatureDigest(`jwk:${effectiveAgent}:${keyid}`, sigBytes),
     new Date((expires + CLOCK_SKEW_SECONDS) * 1000),
   );
 
@@ -492,13 +790,26 @@ export async function verifyHttpSignature(params: {
     });
   }
 
+  let protocol: "web-bot-auth" | "google_ucp" | "ucp" = "web-bot-auth";
+  if (isUcpCandidate) {
+    let isGoogle = false;
+    try {
+      isGoogle = ucpProfileUrl ? isGoogleUcpHost(new URL(ucpProfileUrl).hostname) : false;
+    } catch {
+      isGoogle = false;
+    }
+    protocol = isGoogle ? "google_ucp" : "ucp";
+  }
+
   return {
     status: "valid",
+    protocol,
     provider,
     projectKey,
-    signatureAgent,
+    signatureAgent: effectiveAgent,
+    ucpProfileUrl,
     keyid,
-    tag: tag!,
+    tag: effectiveTag,
     contentDigest: payload.bodyDigest ?? null,
     contentDigestCovered: covered.includes("content-digest") && Boolean(payload.bodyDigest),
     created,

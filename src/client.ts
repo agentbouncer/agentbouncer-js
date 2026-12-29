@@ -685,6 +685,15 @@ export class AgentBouncer {
     return body;
   }
 
+  /** Send buffered telemetry without closing the client. Rejects on delivery failure. */
+  async flushTelemetry(): Promise<void> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    await this.telemetry?.flushBuffered();
+  }
+
   async close() {
     if (this.closed) {
       return;

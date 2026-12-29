@@ -263,6 +263,34 @@ await bouncer.reportFeedback({
 | `@agentbouncer/sdk/contracts` | Zod schemas and TypeScript types for V2 policies and signed bundles |
 | `@agentbouncer/sdk/policy` | Pure deterministic `evaluatePolicy()` engine |
 
+## Sending telemetry before an invocation ends
+
+With `telemetry: true`, the SDK normally sends batches on a timer. A short-lived
+job or serverless function may stop before the next tick. After verification,
+call `await bouncer.flushTelemetry()` to send buffered events and keep the client
+available for the next request.
+
+In a Next.js 15.1+ route handler, you can schedule this after the response
+within the route's execution time limit:
+
+```ts
+import { after } from "next/server";
+
+// Inside the route handler, after verification
+after(async () => {
+  try {
+    await bouncer.flushTelemetry();
+  } catch (error) {
+    console.error("Telemetry delivery failed", error);
+  }
+});
+```
+
+The call does nothing if telemetry is disabled or the buffer is empty.
+It waits for any current send and can send one more batch for events already
+queued behind it. A delivery error rejects the call. A transient failure keeps
+the batch in memory for the next attempt. Call this before `close()`.
+
 ## Graceful Shutdown
 
 ```ts

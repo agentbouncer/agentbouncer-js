@@ -181,6 +181,16 @@ export class TelemetryBuffer {
     });
   }
 
+  async flushBuffered(): Promise<void> {
+    // A retry or in-flight send owns the first flush. Include events already
+    // waiting behind it, without looping as new requests keep arriving.
+    const needsSecondBatch = (this.pending !== null || this.flushPromise !== null) && this.aggregates.size > 0;
+    await this.flush();
+    if (needsSecondBatch) {
+      await this.flush();
+    }
+  }
+
   flush(): Promise<void> {
     if (this.flushPromise) {
       return this.flushPromise;

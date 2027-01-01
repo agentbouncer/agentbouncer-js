@@ -1,6 +1,6 @@
 # @agentbouncer/sdk
 
-Official server-side JavaScript/TypeScript SDK for protecting **Model Context Protocol (MCP)** servers, **Google UCP** & **OpenAI/Stripe ACP** AI commerce storefronts, and signing outbound AI agent requests with almost **zero per-request network latency**.
+Official server-side JavaScript/TypeScript SDK for protecting **Model Context Protocol (MCP)** servers, **Google UCP** & **OpenAI/Stripe ACP** AI commerce storefronts, enforcing **1-Click Passkey (FIDO2 / WebAuthn) Step-Up**, and signing outbound AI agent requests with sub-millisecond in-memory verification.
 
 [![npm version](https://img.shields.io/npm/v/@agentbouncer/sdk.svg)](https://www.npmjs.com/package/@agentbouncer/sdk)
 [![CI](https://github.com/agentbouncer/agentbouncer-js/actions/workflows/ci.yml/badge.svg)](https://github.com/agentbouncer/agentbouncer-js/actions/workflows/ci.yml)
@@ -8,21 +8,20 @@ Official server-side JavaScript/TypeScript SDK for protecting **Model Context Pr
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.12-brightgreen.svg)](https://nodejs.org)
 
 - **Website & Control Plane:** [agentbouncer.io](https://agentbouncer.io)
-- **Live MCP & UCP Readiness Scanner:** [agentbouncer.io/en/scan](https://agentbouncer.io/en/scan)
+- **Developer Documentation:** [agentbouncer.io/en/docs](https://agentbouncer.io/en/docs)
+- **Official Remote MCP Server (31 tools):** `https://mcp.agentbouncer.io/mcp`
 - **Python Server & Client SDK (`FastMCP / FastAPI`):** [`agentbouncer-sdk` on PyPI](https://pypi.org/project/agentbouncer-sdk/)
 
 ---
 
-## Overview
+## What's New in v1.3.0
 
-`User-Agent` headers and static API keys are not enough when autonomous AI agents and shopping platforms call MCP servers, internal APIs, or checkout endpoints. **AgentBouncer** provides an in-process cryptographic identity, authorization, and commerce verification layer built on open standards:
-
-- **In-Process Zero-Latency Verification (`< 0.5 ms`):** Syncs Ed25519-signed policy & key bundles (`agentbouncer-policy-bundle+jws`, 2,200+ active bot & platform keys) in the background with ETag caching, rollback protection, and offline persistence—request payloads, customer carts, and tokens never leave your server.
-- **Multi-Algorithm RFC 9421 & RFC 9530:** Native `node:crypto` HTTP Message Signatures (`Ed25519`, `ES256` / ECDSA P-256 IEEE P1363, `ES384`, `RS256`, `PS256`, `PS512`), multi-signature dictionaries (`sig1` + `sig-ucp`), and streaming SHA-256 `Content-Digest` verification.
-- **Native MCP Protection (`@agentbouncer/sdk/mcp`):** Parses JSON-RPC 2.0 single and batch requests, extracts `tools/call`, `prompts/get`, and `resources/read` targets, enforces tool-level V2 policies, auto-applies `Cache-Control: private, no-store` (CIS MCP Benchmark 10.1), and returns RFC 9728 `WWW-Authenticate` OAuth 2.1 step-up challenges.
-- **AI Commerce Gateway (`@agentbouncer/sdk/commerce`):** First-class support for **Google Universal Commerce Protocol (`UCP 2026-08-25` & MCP Transport Beta)** (`sig-ucp`, `UCP-Agent`, `/.well-known/ucp`, `structuredContent` auto-hydration) and **OpenAI / Stripe / Meta Agentic Commerce Protocol (`ACP 2026-04-17`)** (`/.well-known/acp.json`), shared 24-hour `Idempotency-Key` protection (`409 Conflict`), outbound order webhook signers, and chargeback-proof `ab_rcpt_...` audit receipts.
-- **Agent Passports & Proof-of-Human:** Verify portable PoP-bound `Agent-Passport` JWTs (`cnf.jkt`), **World AgentKit v0.2+** (CAIP-122 / EIP-191 & EIP-1271 smart wallets) & **World Agent Pass** (`auth.world.org` OIDC), A2A signed agent cards, SPIFFE / mTLS workloads, Enterprise OIDC apps, Skyfire KYA, and `x402` payment proofs.
-- **Smart Rate Limiting & Tier-1 Green Corridor:** Pre-crypto IP flood protection for anonymous scrapers with a dedicated green corridor for cryptographically verified Tier-1 platforms (preventing false `429` drops on zero-retry Google UCP checkouts).
+- **O(1) Compiled Bundle Index (`< 0.15 ms`):** Precompiled in-memory lookup index (`CompiledBundleIndex`) for signature locators, policy rules, and active threat sanctions.
+- **3-Layer Identity Model (`verification.identityLayers`):** Separates `runner` (calling AI platform or local MCP client) x `principal` (persistent cryptographic anchor `anc_...` + `SybilResistanceLevel`) x `intentMandate` (scoped single-use mandate locked to `RFC 8785 JCS SHA-256` tool arguments).
+- **1-Click Passkey Step-Up (`enablePasskeyStepUp: true`):** Automatically pauses high-risk MCP `tools/call` operations on rules with `requireIntentMandate: true` / `minPrincipalSybilResistance: "HIGH"`, returns a FIDO2 WebAuthn approval link (`Touch ID / Face ID / Windows Hello / PIN`), and transparently completes the retried call once approved.
+- **Signed Audit Receipts v2 (`agentbouncer-receipt+jws`):** Detached/compact JWS receipts binding canonicalized `RFC 8785 JCS` arguments, caller cryptographic proof, and principal anchor (`createAuditReceiptV2`, `verifyAuditReceiptOffline`) for dispute and chargeback evidence (Visa CE 3.0).
+- **Collective Immunity & Threat Delta:** Fast 15-second background polling of revoked keys, sanctioned principal anchors, and revoked mandates (`ThreatDeltaPayload`), plus `bouncer.reportThreatSignal()` for reporting prompt injections, replay attacks, and mandate tampering.
+- **Expanded Protocol Support & Serverless Telemetry:** Stateless `cnf.jwk` portable passports, Visa TAP (`agent-browser-auth`, `agent-payer-auth`), Mastercard Agent Pay (`agent-pay-auth`), and `await bouncer.flushTelemetry()` for serverless runtimes.
 
 ---
 
@@ -34,7 +33,7 @@ Requires **Node.js >= 22.12** (ESM).
 npm install @agentbouncer/sdk
 ```
 
-Building on Python (`FastMCP`, `FastAPI`, `Starlette`, or `httpx`)? Install the companion Python SDK:
+Building on Python (`FastMCP`, `FastAPI`, `Starlette`, or `httpx`)?
 
 ```bash
 pip install agentbouncer-sdk
@@ -42,7 +41,7 @@ pip install agentbouncer-sdk
 
 ---
 
-## Quick Start 1: Protect an MCP Server
+## Quick Start 1: Protect an MCP Server (+ Optional 1-Click Passkey Step-Up)
 
 Initialize a singleton `AgentBouncer` instance at startup and wrap your Web Fetch `Request -> Response` MCP endpoint with `withMcpProtection`:
 
@@ -59,13 +58,19 @@ export const bouncer = await createAgentBouncer({
   telemetry: true,
 });
 
-export const POST = withMcpProtection(bouncer, async (request, { verification, operations }) => {
-  // Every JSON-RPC operation in the request (including batches) passed V2 policy rules.
-  console.log("Caller:", verification.provider?.slug ?? verification.agent?.type);
-  console.log("Operations:", operations.map((op) => op.tool ?? op.action));
+export const POST = withMcpProtection(
+  bouncer,
+  async (request, { verification, operations }) => {
+    console.log("Runner:", verification.identityLayers?.runner.slug);
+    console.log("Principal Anchor:", verification.identityLayers?.principal.anchorId);
+    console.log("Operations:", operations.map((op) => op.tool ?? op.action));
 
-  return handleMcpTransport(request);
-});
+    return handleMcpTransport(request);
+  },
+  {
+    enablePasskeyStepUp: true,
+  },
+);
 ```
 
 ### Next.js on Vercel (Serverless)
@@ -74,20 +79,17 @@ Set `export const runtime = "nodejs"`, initialize the client lazily per instance
 
 ---
 
-## Quick Start 2: AI Commerce Storefront (Google UCP & OpenAI/Stripe ACP)
+## Quick Start 2: AI Commerce Storefront (Google UCP, OpenAI/Stripe ACP & Passkey Checkout)
 
-Accept direct orders from **Google Search AI Mode / Gemini (`UCP`)** and **ChatGPT / Stripe (`ACP`)** on a single MCP endpoint with automatic `/.well-known/ucp` & `/.well-known/acp.json` discovery, 24-hour idempotency, `result.structuredContent` packaging, and cryptographic chargeback receipts:
+Accept orders from **Google Search AI Mode / Gemini (`UCP`)**, **ChatGPT / Stripe (`ACP`)**, and **Cursor / Claude Desktop** on a single MCP endpoint with automatic `/.well-known/ucp` & `/.well-known/acp.json` discovery, 24-hour idempotency, 1-Click Passkey human checkout confirmation, and signed `ab_rcpt_...` JWS receipts:
 
 ```ts
-import { createAgentBouncer, FilePolicySnapshotStore, generateEs256JwkPair } from "@agentbouncer/sdk";
+import { createAgentBouncer, FilePolicySnapshotStore } from "@agentbouncer/sdk";
 import {
   createCommerceMcpRouter,
-  signAcpOrderWebhook,
-  signUcpOrderWebhook,
   withCommerceMcpProtection,
 } from "@agentbouncer/sdk/commerce";
 
-// Generate once via `generateEs256JwkPair()` or in the AgentBouncer Console (`AI Commerce` tab)
 const merchantUcpJwk = JSON.parse(process.env.MERCHANT_UCP_PRIVATE_JWK!);
 
 const bouncer = await createAgentBouncer({
@@ -96,36 +98,58 @@ const bouncer = await createAgentBouncer({
   trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_KEYS!),
   snapshotStore: new FilePolicySnapshotStore("./.cache/policy-bundle.jws"),
   publicOrigin: "https://shop.example.com",
+  receiptSigningJwk: merchantUcpJwk,
   acp: { enabled: true, bearerTokens: [process.env.ACP_BEARER_TOKEN!] },
   telemetry: true,
 });
 
-const commerceRouter = createCommerceMcpRouter({
-  searchCatalog: async (args) => ({
-    items: await db.products.search(String(args.query ?? "")),
-  }),
-  createCheckout: async (args, { receipt }) => {
-    return await db.checkouts.create({ lineItems: args.line_items, receipt });
+const commerceRouter = createCommerceMcpRouter(
+  {
+    searchCatalog: async (args) => ({
+      items: await db.products.search(String(args.query ?? "")),
+    }),
+    createCheckout: async (args, { receipt }) => {
+      return await db.checkouts.create({ lineItems: args.line_items, receipt });
+    },
+    completeCheckout: async (args, { receipt }) => {
+      const order = await db.orders.complete(String(args.id), args.payment, receipt);
+      return { id: args.id, status: "completed", order, receiptId: receipt.receiptId };
+    },
   },
-  completeCheckout: async (args, { receipt }) => {
-    // Store `receipt` (ab_rcpt_...) alongside the order to dispute "AI hallucinated" chargebacks
-    const order = await db.orders.complete(String(args.id), args.payment, receipt);
-    return { id: args.id, status: "completed", order };
+  {
+    merchantOrigin: "https://shop.example.com",
+    receiptSigningJwk: merchantUcpJwk,
   },
-});
+);
 
 export const GET = withCommerceMcpProtection(bouncer, commerceRouter.handleRequest, {
+  enablePasskeyStepUp: true,
   requireIdempotencyOnMutations: true,
   ucpDiscovery: { mcpEndpoint: "https://shop.example.com/mcp", publicKeys: [merchantUcpJwk] },
   acpDiscovery: { mcpEndpoint: "https://shop.example.com/mcp", supportedCurrencies: ["USD", "EUR"] },
 });
 export const POST = GET;
+export const DELETE = GET;
+```
+
+### Offline Verification of Audit Receipts (`AuditReceipt v2`)
+
+```ts
+import { verifyAuditReceiptOffline } from "@agentbouncer/sdk";
+
+const check = verifyAuditReceiptOffline({
+  receiptJws: savedOrder.receiptJws,
+  publicJwk: merchantPublicJwk,
+  expectedArguments: { id: "chk_101", amount: 14900 },
+});
+// check.valid === true && check.argumentsMatched === true
 ```
 
 ### Signing Outbound Order Lifecycle Webhooks (UCP & ACP)
 
 ```ts
-// 1. Google UCP Order Lifecycle Webhook (RFC 9421 ES256 + Content-Digest + UCP-Agent)
+import { signAcpOrderWebhook, signUcpOrderWebhook } from "@agentbouncer/sdk/commerce";
+
 const ucpWebhookReq = signUcpOrderWebhook({
   url: "https://shoppingdataintegration.googleapis.com/v1/orders/webhooks",
   merchantProfileUrl: "https://shop.example.com/.well-known/ucp",
@@ -134,7 +158,6 @@ const ucpWebhookReq = signUcpOrderWebhook({
 });
 await fetch(ucpWebhookReq);
 
-// 2. OpenAI / Stripe ACP Order Webhook (HMAC-SHA256 `Merchant-Signature: t=...,v1=...`)
 const acpWebhookReq = signAcpOrderWebhook({
   url: "https://platform.example.com/acp/webhooks/orders",
   webhookSecret: process.env.ACP_WEBHOOK_SECRET!,
@@ -146,8 +169,6 @@ await fetch(acpWebhookReq);
 ---
 
 ## Protecting Standard HTTP / API Routes
-
-Use `bouncer.verify()` for full control over the decision object, or `bouncer.require()` to throw `AgentBouncerDeniedError` when `allowed === false`:
 
 ```ts
 import { isOAuthRequired, getRequiredOAuthScopes } from "@agentbouncer/sdk";
@@ -182,8 +203,6 @@ export async function POST(request: Request): Promise<Response> {
 
 ## Signing Outbound Agent Requests
 
-Use `createAgentBouncerSigner` (`Ed25519`, `ES256`, `ES384`, `PS512`, `PS256`, or `RS256`) to sign outbound HTTP, Web Bot Auth, or UCP requests:
-
 ```ts
 import { createAgentBouncerSigner } from "@agentbouncer/sdk";
 
@@ -194,7 +213,8 @@ const signer = createAgentBouncerSigner({
 
 const signedRequest = await signer.signJson({
   url: "https://mcp.example.com/mcp",
-  accessToken: process.env.USER_OAUTH_TOKEN, // optional Bearer token
+  method: "POST",
+  accessToken: process.env.USER_OAUTH_TOKEN,
   json: {
     jsonrpc: "2.0",
     id: 1,
@@ -208,44 +228,20 @@ const response = await fetch(signedRequest);
 
 ---
 
-## Passport Verifiers & Plugins (World AgentKit, mTLS/SPIFFE, Skyfire, `x402`)
+## Threat Signals & Reputation Feedback
 
 ```ts
-import * as worldAgentKit from "@worldcoin/agentkit";
-import {
-  createAgentBouncer,
-  createMtlsHeaderVerifier,
-  createPaymentPassportVerifier,
-  createWorldAgentKitVerifier,
-  FilePolicySnapshotStore,
-  MemoryReplayStore,
-} from "@agentbouncer/sdk";
-
-const bouncer = await createAgentBouncer({
-  projectId: process.env.AGENTBOUNCER_PROJECT_ID!,
-  apiKey: process.env.AGENTBOUNCER_API_KEY!,
-  trustedBundlePublicKeys: JSON.parse(process.env.AGENTBOUNCER_BUNDLE_KEYS!),
-  snapshotStore: new FilePolicySnapshotStore("./.cache/bundle.jws"),
-  agentKitVerifier: createWorldAgentKitVerifier(worldAgentKit, {
-    replayStore: new MemoryReplayStore(),
-  }),
-  passportVerifiers: [
-    createMtlsHeaderVerifier({ trustedProxyConfirmed: true }),
-    createPaymentPassportVerifier({
-      x402Verifier: async (header) => ({ verified: true, payer: "0xabc...", network: "base" }),
-    }),
-  ],
+await bouncer.reportThreatSignal({
+  category: "prompt_injection",
+  severity: "high",
+  verification: result,
+  tool: "execute_sql",
+  reason: "drop_table_payload_detected",
 });
-```
 
----
-
-## Reporting Agent Reputation Feedback
-
-```ts
 await bouncer.reportFeedback({
   verification: result,
-  signal: "positive", // "positive" | "negative" | "abuse"
+  signal: "positive",
   rating: 5,
   reason: "completed_checkout_cleanly",
 });
@@ -253,30 +249,13 @@ await bouncer.reportFeedback({
 
 ---
 
-## Subpath Exports
+## Sending Telemetry Before a Serverless Invocation Ends
 
-| Import Path | Purpose |
-| --- | --- |
-| `@agentbouncer/sdk` | Core `AgentBouncer` client, `AgentBouncerSigner`, key generators, stores, digest helpers, and passport verifiers |
-| `@agentbouncer/sdk/mcp` | `withMcpProtection`, `verifyMcpRequest`, JSON-RPC extraction, CIS `Cache-Control` hardening, and `WWW-Authenticate` builders |
-| `@agentbouncer/sdk/commerce` | Google UCP & OpenAI/Stripe ACP discovery handlers, 24h `MemoryIdempotencyStore`, `createCommerceMcpRouter`, `withCommerceMcpProtection`, order webhook signers, and `CommerceAuditReceipt` |
-| `@agentbouncer/sdk/contracts` | Zod schemas and TypeScript types for V2 policies and signed bundles |
-| `@agentbouncer/sdk/policy` | Pure deterministic `evaluatePolicy()` engine |
-
-## Sending telemetry before an invocation ends
-
-With `telemetry: true`, the SDK normally sends batches on a timer. A short-lived
-job or serverless function may stop before the next tick. After verification,
-call `await bouncer.flushTelemetry()` to send buffered events and keep the client
-available for the next request.
-
-In a Next.js 15.1+ route handler, you can schedule this after the response
-within the route's execution time limit:
+With `telemetry: true`, the SDK batches events on a timer. In serverless functions, call `await bouncer.flushTelemetry()` before the invocation terminates:
 
 ```ts
 import { after } from "next/server";
 
-// Inside the route handler, after verification
 after(async () => {
   try {
     await bouncer.flushTelemetry();
@@ -286,16 +265,17 @@ after(async () => {
 });
 ```
 
-The call does nothing if telemetry is disabled or the buffer is empty.
-It waits for any current send and can send one more batch for events already
-queued behind it. A delivery error rejects the call. A transient failure keeps
-the batch in memory for the next attempt. Call this before `close()`.
+---
 
-## Graceful Shutdown
+## Subpath Exports
 
-```ts
-await bouncer.close();
-```
+| Import Path | Purpose |
+| --- | --- |
+| `@agentbouncer/sdk` | Core `AgentBouncer` client, `AgentBouncerSigner`, `CompiledBundleIndex`, 3-layer identity & `AuditReceipt v2` helpers, key generators, stores, and passport verifiers |
+| `@agentbouncer/sdk/mcp` | `withMcpProtection`, `verifyMcpRequest`, 1-Click Passkey Step-Up interceptor, JSON-RPC extraction, and RFC 9728 `WWW-Authenticate` builders |
+| `@agentbouncer/sdk/commerce` | Google UCP & OpenAI/Stripe ACP discovery handlers, 24h `MemoryIdempotencyStore`, `createCommerceMcpRouter`, `withCommerceMcpProtection`, webhook signers, and `CommerceAuditReceipt` |
+| `@agentbouncer/sdk/contracts` | Zod v4 schemas and TypeScript types for V2 policies, signed bundles, and `ThreatDeltaPayload` |
+| `@agentbouncer/sdk/policy` | Pure deterministic `evaluatePolicy()` engine |
 
 ---
 
@@ -303,11 +283,10 @@ await bouncer.close();
 
 ```bash
 npm ci
-npm run check          # TypeScript strict typecheck (src + tests)
-npm test               # Run offline test suite (Vitest)
-npm run test:coverage  # Generate V8 coverage report
-npm run build          # Build ESM & .d.ts into ./dist
-npm run pack:check     # Inspect published npm tarball contents
+npm run check
+npm test
+npm run build
+npm run pack:check
 ```
 
 ## License

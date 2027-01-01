@@ -1,5 +1,5 @@
 // SDK/src/passports.ts
-import { calculateJwkThumbprint, createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
+import { calculateJwkThumbprint, createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
 import type { JSONWebKeySet, JWK } from "jose";
 import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
 import { canonicalSignatureAgent } from "./contracts.js";
@@ -78,10 +78,33 @@ async function inspectPortablePassportJwt(params: {
   let issuerName: string;
   let unverifiedScheme = "portable_jwt_passport";
 
+const FORBIDDEN_PASSPORT_TYPS = new Set([
+    "agent-intent-mandate+jwt",
+    "verifiable-intent+jwt",
+    "verifiable-intent+sd-jwt",
+    "txn-token+jwt",
+    "transaction-token+jwt",
+    "secevent+jwt",
+    "agentbouncer-policy-bundle+jws",
+    "agentbouncer-threat-delta+jws",
+    "agentbouncer-receipt+jws",
+  ]);
+
   try {
+    const protectedHeader = decodeProtectedHeader(token);
+    const normTyp =
+      typeof protectedHeader.typ === "string"
+        ? protectedHeader.typ.trim().toLowerCase().replace(/^application\//, "")
+        : null;
+    if (normTyp && FORBIDDEN_PASSPORT_TYPS.has(normTyp)) {
+      throw new Error("forbidden_passport_typ");
+    }
     const decoded = decodeJwt(token);
     if (typeof decoded.iss !== "string" || !decoded.iss) {
       throw new Error("missing_issuer");
+    }
+    if (isRecord(decoded.constraints) && decoded.passport_scheme === undefined) {
+      throw new Error("mandate_token_rejected_as_passport");
     }
     issuerName = decoded.iss;
     if (typeof decoded.passport_scheme === "string" && decoded.passport_scheme.trim()) {

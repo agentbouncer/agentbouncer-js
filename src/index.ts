@@ -10,12 +10,46 @@ export { isOAuthRequired, isOAuthScopeDenied, getRequiredOAuthScopes } from "./o
 export { AgentBouncerError, AgentBouncerDeniedError } from "./errors.js";
 export { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
 export {
+  canonicalizeJcs,
   computeJwkThumbprintSync,
+  deriveRfc9421Components,
   generateEd25519JwkPair,
   generateEs256JwkPair,
+  loadPrivateJwkSigner,
+  loadPublicJwkVerifier,
+  sfString,
 } from "./jwk-crypto.js";
 export type { Ed25519JwkPair, Es256JwkPair } from "./jwk-crypto.js";
+export { CompiledBundleIndex, getCompiledBundleIndex } from "./bundle-index.js";
 export type { AccessDecision } from "./policy.js";
+export type { SybilResistanceLevel, ThreatDeltaPayload } from "./contracts.js";
+
+export {
+  SYBIL_RESISTANCE_RANK,
+  computePrincipalAnchorHash,
+  inspectIntentMandate,
+  resolveThreeLayerIdentity,
+} from "./mandates.js";
+
+export type {
+  IntentMandateConstraints,
+  IntentMandateLayer,
+  PrincipalAnchorLayer,
+  RunnerIdentityLayer,
+  ThreeLayerIdentityContext,
+} from "./mandates.js";
+
+export {
+  computeJcsArgumentsSha256,
+  createAuditReceiptV2,
+  signAuditReceiptJws,
+  verifyAuditReceiptOffline,
+} from "./receipts.js";
+
+export type {
+  AgentActionAuditReceiptV2,
+  SignedAuditReceiptV2,
+} from "./receipts.js";
 
 export type {
   AcpVerificationOptions,
@@ -31,12 +65,21 @@ export type {
   AgentKitVerificationContext,
   AgentKitVerifier,
   AgentPassportEvidence,
+  CallerCryptographicProof,
   CustomPassportVerifier,
   PassportVerifierPluginContext,
   ReportAgentFeedbackOptions,
   ReportAgentFeedbackResult,
+  ReportThreatSignalOptions,
+  ReportThreatSignalResult,
+  ThreatSignalCategory,
+  ThreatSignalSeverity,
   UcpVerificationOptions,
   VerifyRequestOptions,
+  CreateStepUpApprovalOptions, 
+  PasskeyStepUpMcpConfig, 
+  StepUpApprovalChallenge, 
+  StepUpApprovalPollResult,
 } from "./types.js";
 
 export type {

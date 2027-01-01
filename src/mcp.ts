@@ -1,14 +1,23 @@
 // SDK/src/mcp.ts
+import { createHash } from "node:crypto";
 import type { AgentBouncer } from "./client.js";
 import { getRequiredOAuthScopes, isOAuthRequired, isOAuthScopeDenied } from "./oauth.js";
 import { readLimitedJson } from "./read-limited-json.js";
-import type { AgentBouncerVerificationResult, VerifyRequestOptions } from "./types.js";
+import { computeJcsArgumentsSha256 } from "./receipts.js";
+import type {
+  AgentBouncerVerificationResult,
+  PasskeyStepUpMcpConfig,
+  VerifyRequestOptions,
+} from "./types.js";
 
 export type ExtractedMcpOperation = {
   jsonRpcId: string | number | null;
   method: string;
   action: string;
   tool: string | null;
+  cleanArguments?: Record<string, unknown> | null;
+  jcsArgumentsSha256?: string | null;
+  embeddedMandateJwt?: string | null;
 };
 
 export type VerifyMcpRequestOptions = Omit<VerifyRequestOptions, "action" | "tool"> & {
@@ -16,6 +25,8 @@ export type VerifyMcpRequestOptions = Omit<VerifyRequestOptions, "action" | "too
   maxBodyBytes?: number;
   allowBatch?: boolean;
   poweredByHeader?: boolean;
+  enablePasskeyStepUp?: boolean;
+  passkeyStepUp?: PasskeyStepUpMcpConfig;
 };
 
 export type McpGuardResult =
@@ -51,9 +62,20 @@ function extractSingleRpcOperation(entry: unknown): ExtractedMcpOperation | null
   const params = isRecord(entry.params) ? entry.params : null;
 
   let tool: string | null = null;
+  let cleanArguments: Record<string, unknown> | null = null;
+  let jcsArgumentsSha256: string | null = null;
+  let embeddedMandateJwt: string | null = null;
 
   if (method === "tools/call" && typeof params?.name === "string" && params.name.trim()) {
     tool = params.name.trim().slice(0, 120);
+    const rawArgs = isRecord(params.arguments) ? params.arguments : {};
+    const copy: Record<string, unknown> = { ...rawArgs };
+    if (typeof copy._agentbouncer_mandate === "string" && copy._agentbouncer_mandate.trim()) {
+      embeddedMandateJwt = copy._agentbouncer_mandate.trim();
+      delete copy._agentbouncer_mandate;
+    }
+    cleanArguments = copy;
+    jcsArgumentsSha256 = computeJcsArgumentsSha256(copy);
   } else if (method === "prompts/get" && typeof params?.name === "string" && params.name.trim()) {
     tool = `prompt:${params.name.trim().slice(0, 110)}`;
   } else if (method === "resources/read" && typeof params?.uri === "string" && params.uri.trim()) {
@@ -65,7 +87,103 @@ function extractSingleRpcOperation(entry: unknown): ExtractedMcpOperation | null
     method,
     action: method,
     tool,
+    cleanArguments,
+    jcsArgumentsSha256,
+    embeddedMandateJwt,
   };
+}
+
+function buildStepUpChallengeMcpResponse(params: {
+  jsonRpcId: string | number | null;
+  tool: string;
+  stepUpCode: string;
+  approvalUrl: string;
+  expiresAt: string;
+  delivery: "mcp_tool_result" | "jsonrpc_error";
+  decisionId?: string | null;
+  poweredByHeader?: boolean;
+}): Response {
+  const {
+    jsonRpcId,
+    tool,
+    stepUpCode,
+    approvalUrl,
+    expiresAt,
+    delivery,
+    decisionId,
+    poweredByHeader = true,
+  } = params;
+
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "private, no-store",
+    "x-agentbouncer-approval-url": escapeHeaderParam(approvalUrl),
+    "x-agentbouncer-step-up-code": escapeHeaderParam(stepUpCode),
+    ...(poweredByHeader ? { "x-protected-by": "AgentBouncer" } : {}),
+    ...(poweredByHeader && decisionId ? { "x-agentbouncer-decision-id": decisionId } : {}),
+  });
+
+  const promptText = [
+    `ACTION PAUSED — HUMAN BIOMETRIC PASSKEY APPROVAL REQUIRED.`,
+    `Ask the user to review and approve '${tool}' via FaceID / TouchID at this one-time link:`,
+    approvalUrl,
+    `Once the user confirms they have approved, retry this exact tool call with identical arguments.`,
+  ].join("\n");
+
+  if (delivery === "jsonrpc_error") {
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: jsonRpcId,
+        error: {
+          code: -32042,
+          message: promptText,
+          data: {
+            reason: "passkey_step_up_required",
+            stepUpCode,
+            approvalUrl,
+            expiresAt,
+            decisionId: decisionId ?? null,
+          },
+        },
+      }),
+      { status: 403, headers },
+    );
+  }
+
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: jsonRpcId,
+      result: {
+        isError: true,
+        structuredContent: {
+          status: "step_up_approval_required",
+          reason: "passkey_step_up_required",
+          tool,
+          stepUpCode,
+          approvalUrl,
+          expiresAt,
+        },
+        content: [
+          {
+            type: "text",
+            text: promptText,
+          },
+        ],
+      },
+    }),
+    { status: 200, headers },
+  );
+}
+
+function cloneRequestWithMandateHeader(original: Request, mandateJwt: string): Request {
+  const headers = new Headers(original.headers);
+  headers.set("agent-intent-mandate", mandateJwt);
+  return new Request(original.url, {
+    method: original.method,
+    headers,
+  });
 }
 
 export function buildMcpWwwAuthenticateHeader(params: {
@@ -206,9 +324,19 @@ export async function verifyMcpRequest(
   bouncer: AgentBouncer,
   options: VerifyMcpRequestOptions,
 ): Promise<McpGuardResult> {
-  const { request, resourceMetadataUrl, maxBodyBytes = 1024 * 1024, allowBatch = true, ...rest } = options;
+  const {
+    request,
+    resourceMetadataUrl,
+    maxBodyBytes = 1024 * 1024,
+    allowBatch = true,
+    enablePasskeyStepUp,
+    passkeyStepUp,
+    ...rest
+  } = options;
   const httpMethod = request.method.toUpperCase();
   const effectiveUrl = options.targetUrl ?? request.url;
+  const stepUpActive = enablePasskeyStepUp === true || passkeyStepUp?.enabled === true;
+  const stepUpDelivery = passkeyStepUp?.delivery ?? "mcp_tool_result";
 
   if (httpMethod === "GET" || httpMethod === "DELETE") {
     const syntheticOp: ExtractedMcpOperation = {
@@ -246,6 +374,7 @@ export async function verifyMcpRequest(
       response: null,
     };
   }
+
   if (httpMethod !== "POST") {
     const syntheticResult: AgentBouncerVerificationResult = {
       verified: false,
@@ -369,12 +498,145 @@ export async function verifyMcpRequest(
   }
 
   const firstOp = operations[0]!;
+  const extractedCtx =
+    firstOp.tool && firstOp.cleanArguments && passkeyStepUp?.extractContext
+      ? passkeyStepUp.extractContext({ tool: firstOp.tool, argumentsPayload: firstOp.cleanArguments })
+      : null;
+
+  const effectiveAmountMinor = rest.requestedAmountMinor ?? extractedCtx?.amountMinor ?? null;
+  const effectiveCurrency = rest.requestedCurrency ?? extractedCtx?.currency ?? null;
+  const effectiveCartDigest = rest.requestedCartDigestSha256 ?? extractedCtx?.cartDigestSha256 ?? null;
+
+  const initialVerifyRequest =
+    firstOp.embeddedMandateJwt && !request.headers.has("agent-intent-mandate")
+      ? new Request(request.url, {
+          method: request.method,
+          headers: (() => {
+            const h = new Headers(request.headers);
+            h.set("agent-intent-mandate", firstOp.embeddedMandateJwt);
+            return h;
+          })(),
+          body: await request.clone().arrayBuffer(),
+        })
+      : request.clone();
+
   let lastVerification = await bouncer.verify({
     ...rest,
-    request,
+    request: initialVerifyRequest,
     action: firstOp.action,
     tool: firstOp.tool,
+    requestedAmountMinor: effectiveAmountMinor,
+    requestedCurrency: effectiveCurrency,
+    requestedCartDigestSha256: effectiveCartDigest,
+    requestedArgumentsSha256: firstOp.jcsArgumentsSha256 ?? rest.requestedArgumentsSha256 ?? null,
   });
+
+  if (
+    !lastVerification.allowed &&
+    stepUpActive &&
+    operations.length === 1 &&
+    firstOp.action === "tools/call" &&
+    firstOp.tool &&
+    firstOp.jcsArgumentsSha256 &&
+    (lastVerification.reason === "intent_mandate_required" ||
+      lastVerification.reason === "principal_anchor_required")
+  ) {
+    const callerKey =
+      lastVerification.callerProof?.jwkThumbprint ??
+      lastVerification.oauth?.sub ??
+      lastVerification.provider?.id ??
+      rest.clientIp ??
+      "anon";
+    const operationKey = createHash("sha256")
+      .update(`${callerKey}|${firstOp.tool}|${firstOp.jcsArgumentsSha256}`)
+      .digest("hex");
+
+    const existingPending = bouncer.getPendingStepUpInternal(operationKey);
+    if (existingPending) {
+      try {
+        const polled = await bouncer.pollStepUpApproval(existingPending.stepUpCode, { consume: false });
+        if (polled.status === "APPROVED" && polled.mandateJwt) {
+          const upgradedVerification = await bouncer.verifyBatchOperationInternal({
+            ...rest,
+            request: cloneRequestWithMandateHeader(request, polled.mandateJwt),
+            action: firstOp.action,
+            tool: firstOp.tool,
+            requestedAmountMinor: effectiveAmountMinor,
+            requestedCurrency: effectiveCurrency,
+            requestedCartDigestSha256: effectiveCartDigest,
+            requestedArgumentsSha256: firstOp.jcsArgumentsSha256,
+            alreadyVerifiedFirstResult: lastVerification,
+          });
+
+          if (upgradedVerification.allowed) {
+            bouncer.deletePendingStepUpInternal(operationKey);
+            void bouncer.pollStepUpApproval(existingPending.stepUpCode, { consume: true }).catch(() => {});
+            return {
+              allowed: true,
+              operations,
+              verification: upgradedVerification,
+              response: null,
+            };
+          }
+        } else if (polled.status === "PENDING") {
+          return {
+            allowed: false,
+            operations,
+            verification: lastVerification,
+            response: buildStepUpChallengeMcpResponse({
+              jsonRpcId: firstOp.jsonRpcId,
+              tool: firstOp.tool,
+              stepUpCode: existingPending.stepUpCode,
+              approvalUrl: existingPending.approvalUrl,
+              expiresAt: existingPending.expiresAt,
+              delivery: stepUpDelivery,
+              decisionId: lastVerification.decisionId,
+              poweredByHeader: options.poweredByHeader,
+            }),
+          };
+        } else {
+          bouncer.deletePendingStepUpInternal(operationKey);
+        }
+      } catch {}
+    }
+
+    try {
+      const created = await bouncer.createStepUpApproval({
+        tool: firstOp.tool,
+        jcsArgumentsSha256: firstOp.jcsArgumentsSha256,
+        actionSummary: extractedCtx?.actionSummary ?? null,
+        amountMinor: effectiveAmountMinor != null ? String(effectiveAmountMinor) : null,
+        currency: effectiveCurrency,
+        cartDigestSha256: effectiveCartDigest,
+        merchantOrigin: new URL(effectiveUrl).origin,
+        verification: lastVerification,
+        ttlSeconds: passkeyStepUp?.ttlSeconds,
+      });
+
+      bouncer.setPendingStepUpInternal(operationKey, {
+        stepUpCode: created.stepUpCode,
+        approvalUrl: created.approvalUrl,
+        expiresAt: created.expiresAt,
+        expiresAtMs: Date.parse(created.expiresAt),
+      });
+
+      return {
+        allowed: false,
+        operations,
+        verification: lastVerification,
+        response: buildStepUpChallengeMcpResponse({
+          jsonRpcId: firstOp.jsonRpcId,
+          tool: firstOp.tool,
+          stepUpCode: created.stepUpCode,
+          approvalUrl: created.approvalUrl,
+          expiresAt: created.expiresAt,
+          delivery: stepUpDelivery,
+          decisionId: lastVerification.decisionId,
+          poweredByHeader: options.poweredByHeader,
+        }),
+      };
+    } catch {}
+  }
 
   if (!lastVerification.allowed) {
     return {
@@ -399,6 +661,7 @@ export async function verifyMcpRequest(
         request,
         action: op.action,
         tool: op.tool,
+        requestedArgumentsSha256: op.jcsArgumentsSha256 ?? null,
         alreadyVerifiedFirstResult: lastVerification,
       });
 

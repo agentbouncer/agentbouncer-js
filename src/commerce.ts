@@ -1,10 +1,21 @@
+// src/commerce.ts
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { AgentBouncer } from "./client.js";
 import { createContentDigest } from "./digest.js";
 import { AgentBouncerError } from "./errors.js";
 import { deriveRfc9421Components, loadPrivateJwkSigner, sfString } from "./jwk-crypto.js";
-import { applyMcpResponseHeaders, verifyMcpRequest, type ExtractedMcpOperation, type VerifyMcpRequestOptions } from "./mcp.js";
+import {
+  applyMcpResponseHeaders,
+  verifyMcpRequest,
+  type ExtractedMcpOperation,
+  type VerifyMcpRequestOptions,
+} from "./mcp.js";
 import { readLimitedJson } from "./read-limited-json.js";
+import {
+  computeJcsArgumentsSha256,
+  createAuditReceiptV2,
+  type AgentActionAuditReceiptV2,
+} from "./receipts.js";
 import type { AgentBouncerVerificationResult } from "./types.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -16,10 +27,6 @@ function toArrayBufferBody(bytes: Uint8Array): ArrayBuffer {
   copy.set(bytes);
   return copy.buffer;
 }
-
-// ============================================================================
-// 1. Discovery Manifests: Google UCP (/.well-known/ucp) & ACP (/.well-known/acp.json)
-// ============================================================================
 
 export type UcpDiscoveryOptions = {
   version?: string;
@@ -208,10 +215,6 @@ export function createAcpWellKnownHandler(options: AcpDiscoveryOptions): () => R
     });
 }
 
-// ============================================================================
-// 2. 24-Hour Idempotency Store (Shared across Google UCP & OpenAI/Stripe ACP)
-// ============================================================================
-
 export type StoredIdempotentResponse = {
   payloadHash: string;
   status: number;
@@ -257,7 +260,6 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
 }
 
 export const MUTATING_COMMERCE_TOOLS = new Set([
-  // Google UCP MCP tools
   "create_checkout",
   "update_checkout",
   "complete_checkout",
@@ -265,7 +267,6 @@ export const MUTATING_COMMERCE_TOOLS = new Set([
   "create_cart",
   "update_cart",
   "cancel_cart",
-  // OpenAI / Stripe ACP MCP tools
   "create_checkout_session",
   "update_checkout_session",
   "complete_checkout_session",
@@ -313,10 +314,6 @@ export function extractIdempotencyKey(
 export function computeIdempotencyPayloadHash(scope: string, rawPayload: string | Uint8Array): string {
   return createHash("sha256").update(scope).update("\0").update(rawPayload).digest("hex");
 }
-
-// ============================================================================
-// 3. Outbound Order Lifecycle Webhook Signers (Google UCP & OpenAI/Stripe ACP)
-// ============================================================================
 
 export type SignUcpOrderWebhookOptions = {
   url: string;
@@ -422,10 +419,6 @@ export type SignAcpOrderWebhookOptions = {
   headers?: HeadersInit;
 };
 
-/**
- * Signs an outbound ACP (2026-04-17) order lifecycle webhook using HMAC-SHA256:
- * `Merchant-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256("<t>.<raw_body>")>`
- */
 export function signAcpOrderWebhook(options: SignAcpOrderWebhookOptions): Request {
   if (!options.webhookSecret) {
     throw new AgentBouncerError("webhookSecret is required for ACP order webhooks.", {
@@ -490,15 +483,19 @@ export function verifyAcpWebhookSignature(params: {
   });
 }
 
-// ============================================================================
-// 4. Chargeback Audit Receipts & MCP Commerce Router (Catalog + Cart + Checkout)
-// ============================================================================
-
 export type CommerceAuditReceipt = {
   receiptId: string;
   decisionId: string | null;
   verifiedAt: string;
-  protocol: "google_ucp" | "ucp" | "acp" | "web-bot-auth" | "oauth" | "unverified";
+  protocol:
+    | "google_ucp"
+    | "ucp"
+    | "acp"
+    | "visa_tap"
+    | "mastercard_agent_pay"
+    | "web-bot-auth"
+    | "oauth"
+    | "unverified";
   tool: string;
   idempotencyKey: string | null;
   argumentsSha256: string;
@@ -511,6 +508,8 @@ export type CommerceAuditReceipt = {
   tag: string | null;
   bundleId: string | null;
   bundleSha256: string | null;
+  v2?: AgentActionAuditReceiptV2 | null;
+  receiptJws?: string | null;
 };
 
 export function buildCommerceAuditReceipt(params: {
@@ -518,8 +517,17 @@ export function buildCommerceAuditReceipt(params: {
   tool: string;
   argumentsPayload: unknown;
   idempotencyKey?: string | null;
+  merchantOrigin?: string | null;
+  signingPrivateJwk?: Record<string, unknown> | null;
 }): CommerceAuditReceipt {
-  const { verification, tool, argumentsPayload, idempotencyKey = null } = params;
+  const {
+    verification,
+    tool,
+    argumentsPayload,
+    idempotencyKey = null,
+    merchantOrigin = null,
+    signingPrivateJwk = null,
+  } = params;
   const schemes = new Set((verification.passports ?? []).filter((p) => p.status === "verified").map((p) => p.scheme));
 
   const protocol: CommerceAuditReceipt["protocol"] = schemes.has("google_ucp")
@@ -528,20 +536,48 @@ export function buildCommerceAuditReceipt(params: {
       ? "ucp"
       : schemes.has("acp")
         ? "acp"
-        : verification.tag === "web-bot-auth"
-          ? "web-bot-auth"
-          : verification.oauth?.authenticated
-            ? "oauth"
-            : "unverified";
+        : verification.request?.protocol === "visa_tap"
+          ? "visa_tap"
+          : verification.request?.protocol === "mastercard_agent_pay"
+            ? "mastercard_agent_pay"
+            : verification.tag === "web-bot-auth"
+              ? "web-bot-auth"
+              : verification.oauth?.authenticated
+                ? "oauth"
+                : "unverified";
 
-  const argsHash = createHash("sha256")
-    .update(JSON.stringify(argumentsPayload ?? {}))
-    .digest("hex");
+  const argsHash = computeJcsArgumentsSha256(argumentsPayload);
+
+  let v2Receipt: AgentActionAuditReceiptV2 | null = null;
+  let receiptJws: string | null = null;
+
+  if (verification.identityLayers) {
+    const built = createAuditReceiptV2({
+      decisionId: verification.decisionId ?? null,
+      issuedAt: verification.verifiedAt,
+      merchantOrigin,
+      protocol,
+      mcpMethod: "tools/call",
+      tool,
+      idempotencyKey,
+      argumentsPayload,
+      contentDigest: verification.request?.contentDigest ?? null,
+      contentDigestCovered: verification.request?.contentDigestCovered ?? false,
+      identityLayers: verification.identityLayers,
+      callerSignatureInput: verification.callerProof?.signatureInput ?? null,
+      callerSignatureSha256: verification.callerProof?.signatureSha256 ?? null,
+      bundleId: verification.snapshot?.bundleId ?? null,
+      bundleSha256: verification.snapshot?.bundleSha256 ?? null,
+      signingPrivateJwk,
+    });
+    v2Receipt = built.receipt;
+    receiptJws = built.receiptJws;
+  }
 
   return {
-    receiptId: `ab_rcpt_${randomUUID().replace(/-/g, "")}`,
+    receiptId: v2Receipt?.receiptId ?? `ab_rcpt_${randomUUID().replace(/-/g, "")}`,
     decisionId: verification.decisionId ?? null,
-    verifiedAt: verification.verifiedAt ?? new Date().toISOString(),
+    verifiedAt: v2Receipt?.issuedAt ?? verification.verifiedAt ?? new Date().toISOString(),
     protocol,
     tool,
     idempotencyKey,
@@ -555,14 +591,11 @@ export function buildCommerceAuditReceipt(params: {
     tag: verification.tag ?? null,
     bundleId: verification.snapshot?.bundleId ?? null,
     bundleSha256: verification.snapshot?.bundleSha256 ?? null,
+    v2: v2Receipt,
+    receiptJws,
   };
 }
 
-/**
- * Formats a JSON object as an MCP tools/call result satisfying BOTH:
- * - Google UCP over MCP (`result.structuredContent` required!)
- * - Standard MCP clients like Claude / ChatGPT (`result.content` text array)
- */
 export function formatUcpMcpToolResult(structuredPayload: Record<string, unknown>) {
   return {
     structuredContent: structuredPayload,
@@ -575,11 +608,6 @@ export function formatUcpMcpToolResult(structuredPayload: Record<string, unknown
   };
 }
 
-/**
- * Inspects an outgoing JSON-RPC MCP response for UCP tools:
- * If `result.structuredContent` is missing but `result.content[0].text` contains valid JSON,
- * automatically hydrates `result.structuredContent` so Google UCP never drops the checkout silently.
- */
 export function ensureUcpStructuredContent(
   rpcResponseObj: unknown,
   options?: { onAutoHydrated?: (message: string) => void },
@@ -613,9 +641,7 @@ export function ensureUcpStructuredContent(
             },
           };
         }
-      } catch {
-        // Ignore non-JSON text
-      }
+      } catch {}
     }
   }
 
@@ -631,18 +657,54 @@ export type CommerceToolContext = {
 };
 
 export type CommerceStoreHandlers = {
-  searchCatalog?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  lookupCatalog?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  getProduct?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  createCart?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  getCart?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  updateCart?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  cancelCart?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  createCheckout: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  getCheckout?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  updateCheckout?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  completeCheckout: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  cancelCheckout?: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  searchCatalog?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  lookupCatalog?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  getProduct?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  createCart?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  getCart?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  updateCart?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  cancelCart?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  createCheckout: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  getCheckout?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  updateCheckout?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  completeCheckout: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  cancelCheckout?: (
+    args: Record<string, unknown>,
+    ctx: CommerceToolContext,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
 };
 
 export type McpToolDescriptor = {
@@ -651,16 +713,27 @@ export type McpToolDescriptor = {
   inputSchema: Record<string, unknown>;
 };
 
-export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options?: { serverName?: string; serverVersion?: string }) {
+export function createCommerceMcpRouter(
+  handlers: CommerceStoreHandlers,
+  options?: {
+    serverName?: string;
+    serverVersion?: string;
+    merchantOrigin?: string | null;
+    receiptSigningJwk?: Record<string, unknown> | null;
+  },
+) {
   const serverName = options?.serverName ?? "agentbouncer-commerce-mcp";
-  const serverVersion = options?.serverVersion ?? "1.2.0";
+  const serverVersion = options?.serverVersion ?? "1.3.0";
 
   const toolMap = new Map<
     string,
     {
       description: string;
       schema: Record<string, unknown>;
-      fn: (args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
+      fn: (
+        args: Record<string, unknown>,
+        ctx: CommerceToolContext,
+      ) => Promise<Record<string, unknown>> | Record<string, unknown>;
     }
   >();
 
@@ -668,7 +741,12 @@ export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options
     name: string,
     description: string,
     requiredProps: string[],
-    fn: ((args: Record<string, unknown>, ctx: CommerceToolContext) => Promise<Record<string, unknown>> | Record<string, unknown>) | undefined,
+    fn:
+      | ((
+          args: Record<string, unknown>,
+          ctx: CommerceToolContext,
+        ) => Promise<Record<string, unknown>> | Record<string, unknown>)
+      | undefined,
   ) => {
     if (!fn) return;
     toolMap.set(name, {
@@ -682,29 +760,50 @@ export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options
     });
   };
 
-  // Catalog tools (Google UCP & universal MCP search)
   register("search_catalog", "Search store product catalog by query and filters.", [], handlers.searchCatalog);
-  register("lookup_catalog", "Look up catalog items by IDs or SKUs.", [], handlers.lookupCatalog ?? handlers.getProduct);
-  register("get_product", "Retrieve detailed product information, pricing, and availability.", [], handlers.getProduct ?? handlers.lookupCatalog);
+  register(
+    "lookup_catalog",
+    "Look up catalog items by IDs or SKUs.",
+    [],
+    handlers.lookupCatalog ?? handlers.getProduct,
+  );
+  register(
+    "get_product",
+    "Retrieve detailed product information, pricing, and availability.",
+    [],
+    handlers.getProduct ?? handlers.lookupCatalog,
+  );
 
-  // Cart tools
   register("create_cart", "Create a shopping cart with line items.", [], handlers.createCart);
   register("get_cart", "Retrieve an existing shopping cart by ID.", ["id"], handlers.getCart);
   register("update_cart", "Update items in an existing shopping cart.", ["id"], handlers.updateCart);
   register("cancel_cart", "Cancel or clear a shopping cart.", ["id"], handlers.cancelCart);
 
-  // Google UCP Checkout tools
   register("create_checkout", "Create a UCP checkout session.", [], handlers.createCheckout);
   register("get_checkout", "Get current state of a UCP checkout session.", ["id"], handlers.getCheckout);
-  register("update_checkout", "Update buyer, fulfillment, or payment details on a UCP checkout session.", ["id"], handlers.updateCheckout);
-  register("complete_checkout", "Finalize payment and place the order for a UCP checkout session.", ["id"], handlers.completeCheckout);
+  register(
+    "update_checkout",
+    "Update buyer, fulfillment, or payment details on a UCP checkout session.",
+    ["id"],
+    handlers.updateCheckout,
+  );
+  register(
+    "complete_checkout",
+    "Finalize payment and place the order for a UCP checkout session.",
+    ["id"],
+    handlers.completeCheckout,
+  );
   register("cancel_checkout", "Cancel an active UCP checkout session.", ["id"], handlers.cancelCheckout);
 
-  // OpenAI / Stripe / Meta ACP Checkout Session aliases -> routed to the exact same store functions!
   register("create_checkout_session", "Create an ACP checkout session.", [], handlers.createCheckout);
   register("get_checkout_session", "Get current state of an ACP checkout session.", [], handlers.getCheckout);
   register("update_checkout_session", "Update an ACP checkout session.", [], handlers.updateCheckout);
-  register("complete_checkout_session", "Complete an ACP checkout session and create an order.", [], handlers.completeCheckout);
+  register(
+    "complete_checkout_session",
+    "Complete an ACP checkout session and create an order.",
+    [],
+    handlers.completeCheckout,
+  );
   register("cancel_checkout_session", "Cancel an ACP checkout session.", [], handlers.cancelCheckout);
 
   function listTools(): McpToolDescriptor[] {
@@ -719,10 +818,28 @@ export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options
     request: Request,
     context: { verification: AgentBouncerVerificationResult; operations: ExtractedMcpOperation[] },
   ): Promise<Response> {
+    const httpMethod = request.method.toUpperCase();
+    if (httpMethod === "DELETE") {
+      return new Response(null, {
+        status: 204,
+        headers: { "cache-control": "no-store" },
+      });
+    }
+    if (httpMethod !== "POST") {
+      return new Response(null, {
+        status: 405,
+        headers: {
+          allow: "POST, DELETE",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
     const rawJson = await readLimitedJson(request.clone(), 1024 * 1024);
     const isBatch = Array.isArray(rawJson);
     const entries = isBatch ? rawJson : [rawJson];
     const responses: Array<Record<string, unknown>> = [];
+    const inferredOrigin = options?.merchantOrigin ?? new URL(request.url).origin;
 
     for (const entry of entries) {
       if (!isRecord(entry)) continue;
@@ -781,6 +898,8 @@ export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options
           tool: toolName,
           argumentsPayload: toolArgs,
           idempotencyKey,
+          merchantOrigin: inferredOrigin,
+          signingPrivateJwk: options?.receiptSigningJwk ?? null,
         });
 
         const output = await registered.fn(toolArgs, {
@@ -821,10 +940,6 @@ export function createCommerceMcpRouter(handlers: CommerceStoreHandlers, options
     handleRequest,
   };
 }
-
-// ============================================================================
-// 5. Unified Commerce MCP Protection Middleware (UCP + ACP + 24h Idempotency)
-// ============================================================================
 
 export type WithCommerceMcpProtectionOptions = Omit<VerifyMcpRequestOptions, "request"> & {
   idempotencyStore?: IdempotencyStore;
@@ -909,7 +1024,7 @@ export function withCommerceMcpProtection(
   options?: WithCommerceMcpProtectionOptions,
 ) {
   const idempotencyStore = options?.idempotencyStore ?? new MemoryIdempotencyStore();
-  const idempotencyTtlMs = options?.idempotencyTtlMs ?? 86_400_000; // 24 hours
+  const idempotencyTtlMs = options?.idempotencyTtlMs ?? 86_400_000;
   const requireIdempotency = options?.requireIdempotencyOnMutations ?? false;
   const autoHydrate = options?.autoHydrateStructuredContent ?? true;
   const ucpWellKnown = options?.ucpDiscovery ? createUcpWellKnownHandler(options.ucpDiscovery) : null;
@@ -928,12 +1043,12 @@ export function withCommerceMcpProtection(
     }
 
     const guard = await verifyMcpRequest(bouncer, { ...options, request });
-if (!guard.allowed) {
-   return applyMcpResponseHeaders(
-     createUcpCompliantDenialIfApplicable(request, guard.verification, guard.response),
-     { decisionId: guard.verification.decisionId, poweredByHeader: options?.poweredByHeader },
-   );
- }
+    if (!guard.allowed) {
+      return applyMcpResponseHeaders(
+        createUcpCompliantDenialIfApplicable(request, guard.verification, guard.response),
+        { decisionId: guard.verification.decisionId, poweredByHeader: options?.poweredByHeader },
+      );
+    }
 
     let rawBodyText: string | null = null;
     let parsedRpc: unknown = null;
@@ -977,7 +1092,6 @@ if (!guard.allowed) {
     let payloadHash: string | null = null;
 
     if (scopedIdemKey && rawBodyText !== null && hasMutatingCommerceOp) {
-      // Exclude volatile JSON-RPC `id` from payload hash so retries with a new RPC request id match the same business mutation
       const canonicalForHash =
         isRecord(parsedRpc) && isRecord(parsedRpc.params)
           ? JSON.stringify(parsedRpc.params)
@@ -1031,9 +1145,7 @@ if (!guard.allowed) {
           if (hydrated.modified) {
             finalBody = JSON.stringify(hydrated.payload);
           }
-        } catch {
-          // Leave non-JSON response body intact
-        }
+        } catch {}
       }
 
       const outHeaders = new Headers(response.headers);
@@ -1060,8 +1172,8 @@ if (!guard.allowed) {
     }
 
     return applyMcpResponseHeaders(response, {
-   decisionId: guard.verification.decisionId,
-   poweredByHeader: options?.poweredByHeader,
- });
+      decisionId: guard.verification.decisionId,
+      poweredByHeader: options?.poweredByHeader,
+    });
   };
 }

@@ -7,7 +7,7 @@ import type { UcpVerificationOptions } from "./types.js";
 
 const DEFAULT_TRUSTED_UCP_DOMAINS = ["ucp.goog", "www.google.com"];
 const MIN_CACHE_TTL_MS = 60_000;
-const DEFAULT_MAX_CACHE_TTL_MS = 86_400_000; // 24h per Google UCP spec
+const DEFAULT_MAX_CACHE_TTL_MS = 86_400_000;
 const MAX_CACHED_PROFILES = 500;
 
 type CachedUcpProfile = {
@@ -19,10 +19,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/**
- * Extract profile="https://..." from RFC 8941 UCP-Agent dictionary header
- * (e.g. `profile="https://ucp.goog/profiles/2026-04-08/ucp.json"`).
- */
 export function parseUcpAgentHeader(rawValue: string | null | undefined): string | null {
   if (!rawValue) return null;
   const trimmed = rawValue.trim();
@@ -30,7 +26,6 @@ export function parseUcpAgentHeader(rawValue: string | null | undefined): string
 
   let extracted: string | null = null;
 
-  // Match RFC 8941 dictionary member: profile="https://..."
   const profileMatch = /(?:^|,)\s*profile\s*=\s*"([^"\\]+)"/i.exec(trimmed);
   if (profileMatch?.[1]) {
     extracted = profileMatch[1].trim();
@@ -150,7 +145,6 @@ function parseCacheControlMaxAgeMs(cacheControl: string | null, maxTtlMs: number
 function extractKeysFromUcpDocument(doc: unknown): AgentBouncerPolicyBundle["providers"][number]["keys"] {
   if (!isRecord(doc)) return [];
 
-  // UCP 2026-08-25 uses root `keys[]`; Google ucp.goog & 2026-04-08 use `signing_keys[]`; JWKS uses `jwks.keys[]`
   const candidateArrays: unknown[][] = [];
   if (Array.isArray(doc.keys)) candidateArrays.push(doc.keys);
   if (Array.isArray(doc.signing_keys)) candidateArrays.push(doc.signing_keys);
@@ -282,7 +276,6 @@ export class UcpProfileResolver {
       if (!requiredKid || cached.provider.keys.some((k) => k.kid === requiredKid)) {
         return cached.provider;
       }
-      // If Google rotated keys and sent a new kid, allow re-fetch at most once per 60s
       if (cached.expiresAtMs - now > this.maxCacheAgeMs - MIN_CACHE_TTL_MS) {
         return cached.provider;
       }
@@ -331,26 +324,31 @@ export class UcpProfileResolver {
         slug: isGoogle ? "google-ucp" : `ucp-${hostSlug}`.slice(0, 120),
         name: isGoogle ? "Google UCP" : `UCP Agent (${parsedUrl.hostname.toLowerCase()})`,
         kind: isGoogle ? "AGENT_PLATFORM" : "EXTERNAL_UCP_AGENT",
-        tier: isTrustedDomain ? "TIER_1" : "TIER_2",
-        status: isGoogle ? "RECOGNIZED" : "VERIFIED",
-        isTrusted: true,
-        trustScore: isTrustedDomain ? 95 : 78,
+        tier: isTrustedDomain ? "TIER_1" : "TIER_3",
+        status: isGoogle ? "RECOGNIZED" : "SELF_SIGNED",
+        isTrusted: isTrustedDomain,
+        isMultiTenant: isGoogle,
+        sybilResistance: isTrustedDomain ? "HIGH" : "LOW",
+        domainAgeDays: null,
+        trustScore: isTrustedDomain ? 95 : 10,
         abuseScore: 0,
-        identityConfidence: isTrustedDomain ? 95 : 80,
-        securityPosture: isTrustedDomain ? 95 : 80,
+        identityConfidence: isTrustedDomain ? 95 : 20,
+        securityPosture: isTrustedDomain ? 95 : 50,
         signatureAgent: parsedUrl.origin.toLowerCase(),
         keys,
-        passports: [
-          {
-            scheme: isGoogle ? "google_ucp" : "ucp",
-            assertionType: "UCP_AGENT_PROFILE",
-            issuer: parsedUrl.origin.toLowerCase(),
-            status: "ACTIVE",
-            subject: parsedUrl.toString(),
-            score: isTrustedDomain ? 95 : 78,
-            expiresAt: null,
-          },
-        ],
+        passports: isTrustedDomain
+          ? [
+              {
+                scheme: isGoogle ? "google_ucp" : "ucp",
+                assertionType: "UCP_AGENT_PROFILE",
+                issuer: parsedUrl.origin.toLowerCase(),
+                status: "ACTIVE",
+                subject: parsedUrl.toString(),
+                score: 95,
+                expiresAt: null,
+              },
+            ]
+          : [],
       };
 
       const ttlMs = parseCacheControlMaxAgeMs(response.headers.get("cache-control"), this.maxCacheAgeMs);

@@ -480,3 +480,30 @@ export function loadPublicJwkVerifier(
 
   throw new Error(`Unsupported JWK kty: ${String(kty)}`);
 }
+
+export function canonicalizeJcs(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new AgentBouncerError("Cannot JCS-canonicalize non-finite number (NaN/Infinity).", {
+        code: "jcs_non_finite_number",
+      });
+    }
+    return Object.is(value, -0) ? "0" : JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalizeJcs(item))).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec)
+      .filter((key) => rec[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalizeJcs(rec[key])}`).join(",")}}`;
+  }
+  throw new AgentBouncerError(`Unsupported type in JCS canonicalization: ${typeof value}`, {
+    code: "jcs_unsupported_type",
+  });
+}

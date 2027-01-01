@@ -1,20 +1,35 @@
-//SDK/src/http-signature.ts
+// SDK/src/http-signature.ts
 import { createHash } from "node:crypto";
+import { decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
 import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
-import { canonicalSignatureAgent } from "./contracts.js";
-import { deriveRfc9421Components, loadPublicJwkVerifier, sfString } from "./jwk-crypto.js";
+import { getCompiledBundleIndex, normalizeCanonicalAgentUrl, type CompiledBundleIndex } from "./bundle-index.js";
+import { PublicJwkSchema } from "./contracts.js";
+import { computeJwkThumbprintSync, deriveRfc9421Components, loadPublicJwkVerifier, sfString } from "./jwk-crypto.js";
 import type { AgentBouncerReplayStore } from "./replay-store.js";
 import type { UcpDynamicProviderResolver, VerifyPayloadOptions } from "./types.js";
 import { canonicalUcpOrigin, isGoogleUcpHost, parseUcpAgentHeader } from "./ucp-resolver.js";
 
-const MAX_WINDOW_SECONDS = 300;
+const DEFAULT_MAX_WINDOW_SECONDS = 300;
+const VISA_TAP_MAX_WINDOW_SECONDS = 480;
 const CLOCK_SKEW_SECONDS = 30;
 const MAX_CANDIDATE_SIGNATURES = 5;
 
-const SUPPORTED_WBA_TAGS = new Set(["web-bot-auth"]);
+const SUPPORTED_WBA_TAGS = new Set(["web-bot-auth", "wimse-http-sig", "aauth"]);
+const SUPPORTED_PAYMENT_AGENT_TAGS = new Set([
+  "agent-browser-auth",
+  "agent-payer-auth",
+  "agent-pay-auth",
+]);
 const SUPPORTED_UCP_TAGS = new Set(["ucp-rest-request", "ucp", "ucp-webhook", "ucp-order-webhook"]);
-const WELL_KNOWN_DIRECTORY_SUFFIX = "/.well-known/http-message-signatures-directory";
-const WELL_KNOWN_UCP_SUFFIXES = ["/.well-known/ucp.json", "/.well-known/ucp"];
+
+export type SignatureSubProtocol =
+  | "web-bot-auth"
+  | "google_ucp"
+  | "ucp"
+  | "visa_tap"
+  | "mastercard_agent_pay"
+  | "wimse"
+  | "aauth";
 
 export type HttpSignatureResult =
   | {
@@ -32,50 +47,26 @@ export type HttpSignatureResult =
   | {
       status: "valid";
       protocol: "web-bot-auth" | "google_ucp" | "ucp";
+      subProtocol: SignatureSubProtocol;
       provider: AgentBouncerPolicyBundle["providers"][number] | null;
       projectKey: AgentBouncerPolicyBundle["projectKeys"][number] | null;
       signatureAgent: string;
       ucpProfileUrl?: string | null;
       keyid: string;
+      jwkThumbprint: string;
       tag: string;
+      nonce: string | null;
       contentDigest: string | null;
       contentDigestCovered: boolean;
       created: number;
       expires: number;
+      rawSignatureInput: string;
+      signatureSha256: string;
+      resolvedViaStatelessPassport?: boolean;
     };
 
-function normalizeSignatureAgent(value: string | null): string | null {
-  if (!value) return null;
-
-  let raw = value.trim();
-  const dictMatch = /^[a-zA-Z0-9_.*-]+=\s*("[^"]+")(?:\s*;.*)?$/.exec(raw);
-  if (dictMatch?.[1]) {
-    raw = dictMatch[1];
-  }
-
-  try {
-    let canonical = canonicalSignatureAgent(raw);
-    const lower = canonical.toLowerCase();
-    if (lower.endsWith(WELL_KNOWN_DIRECTORY_SUFFIX)) {
-      canonical = canonical.slice(0, -WELL_KNOWN_DIRECTORY_SUFFIX.length) || canonical;
-    } else {
-      for (const suffix of WELL_KNOWN_UCP_SUFFIXES) {
-        if (lower.endsWith(suffix)) {
-          canonical = canonical.slice(0, -suffix.length) || canonical;
-          break;
-        }
-      }
-    }
-
-    const parsed = new URL(canonical);
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
-      return null;
-    }
-
-    return canonical;
-  } catch {
-    return null;
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function splitTopLevelDictionaryMembers(rawHeader: string): string[] {
@@ -147,11 +138,13 @@ type ParsedSignatureEntry = {
   keyid: string;
   tag: string | null;
   alg: string | null;
+  nonce: string | null;
   created: number;
   expires: number | null;
   components: Array<{ name: string; dictKey: string | null }>;
   covered: string[];
   canonicalSigParams: string;
+  rawMember: string;
 };
 
 function parseSingleSignatureInputMember(rawMember: string): ParsedSignatureEntry | null {
@@ -247,6 +240,7 @@ function parseSingleSignatureInputMember(rawMember: string): ParsedSignatureEntr
   const keyid = paramsMap.get("keyid");
   const rawTag = paramsMap.get("tag");
   const rawAlg = paramsMap.get("alg");
+  const rawNonce = paramsMap.get("nonce");
   const created = paramsMap.get("created");
   const rawExpires = paramsMap.get("expires");
 
@@ -254,6 +248,7 @@ function parseSingleSignatureInputMember(rawMember: string): ParsedSignatureEntr
     typeof keyid !== "string" ||
     !keyid ||
     (rawTag !== undefined && typeof rawTag !== "string") ||
+    (rawNonce !== undefined && (typeof rawNonce !== "string" || rawNonce.length > 256)) ||
     typeof created !== "number" ||
     created < 0 ||
     (rawExpires !== undefined && (typeof rawExpires !== "number" || rawExpires <= created))
@@ -273,11 +268,13 @@ function parseSingleSignatureInputMember(rawMember: string): ParsedSignatureEntr
     keyid,
     tag: typeof rawTag === "string" ? rawTag : null,
     alg: typeof rawAlg === "string" ? rawAlg : null,
+    nonce: typeof rawNonce === "string" && rawNonce.trim() ? rawNonce.trim() : null,
     created,
     expires: typeof rawExpires === "number" ? rawExpires : null,
     components,
     covered: components.map((c) => c.name),
     canonicalSigParams: `(${compTokens.join(" ")})${paramTokens.join("")}`,
+    rawMember: trimmed,
   };
 }
 
@@ -309,8 +306,189 @@ function extractDictStringMember(rawHeader: string, memberKey: string): string |
   return null;
 }
 
-function signatureDigest(principalId: string, signatureBytes: Uint8Array) {
-  return createHash("sha256").update(principalId).update("\0").update(signatureBytes).digest("hex");
+function signatureDigest(principalId: string, signatureBytes: Uint8Array, nonce: string | null) {
+  const h = createHash("sha256").update(principalId).update("\0").update(signatureBytes);
+  if (nonce) {
+    h.update("\0").update(nonce);
+  }
+  return h.digest("hex");
+}
+
+const FORBIDDEN_STATELESS_PASSPORT_TYPS = new Set([
+  "agent-intent-mandate+jwt",
+  "verifiable-intent+jwt",
+  "verifiable-intent+sd-jwt",
+  "txn-token+jwt",
+  "transaction-token+jwt",
+  "secevent+jwt",
+  "agentbouncer-policy-bundle+jws",
+  "agentbouncer-threat-delta+jws",
+  "agentbouncer-receipt+jws",
+]);
+
+async function tryResolveStatelessPassportKey(params: {
+  headers: Headers;
+  compiledIndex: CompiledBundleIndex;
+  expectedAgent: string;
+  requiredKid: string;
+  expectedHost: string;
+}): Promise<{
+  provider: AgentBouncerPolicyBundle["providers"][number];
+  jwk: Record<string, unknown>;
+  jwkThumbprint: string;
+} | null> {
+  const { headers, compiledIndex, expectedAgent, requiredKid, expectedHost } = params;
+  const rawPassport = headers.get("agent-passport") ?? headers.get("sec-agent-passport");
+  if (!rawPassport) return null;
+
+  const token = rawPassport.trim().replace(/^Bearer\s+/i, "");
+  if (!token || token.length > 16_384) return null;
+
+  let issuerName: string;
+  try {
+    const header = decodeProtectedHeader(token);
+    const normTyp =
+      typeof header.typ === "string" ? header.typ.trim().toLowerCase().replace(/^application\//, "") : null;
+    if (normTyp && FORBIDDEN_STATELESS_PASSPORT_TYPS.has(normTyp)) {
+      return null;
+    }
+    const decoded = decodeJwt(token);
+    if (typeof decoded.iss !== "string" || !decoded.iss) return null;
+    if (isRecord(decoded.constraints) && decoded.passport_scheme === undefined) return null;
+    issuerName = decoded.iss;
+  } catch {
+    return null;
+  }
+
+  const trusted = compiledIndex.getPassportIssuer(issuerName);
+  if (!trusted || Date.parse(trusted.issuerConfig.keysValidUntil) <= Date.now()) {
+    return null;
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, trusted.jwksResolver, {
+      issuer: trusted.issuerConfig.issuer,
+      algorithms: trusted.issuerConfig.algorithms,
+      requiredClaims: ["iss", "sub", "exp"],
+      clockTolerance: 30,
+    });
+
+    if (payload.aud) {
+      const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+      const okAud = auds.some(
+        (a) =>
+          typeof a === "string" &&
+          (a === "*" || a.toLowerCase() === expectedHost || a.toLowerCase() === `https://${expectedHost}`),
+      );
+      if (!okAud) return null;
+    }
+
+    if (typeof payload.sig_agent === "string") {
+      const normPassportAgent = normalizeCanonicalAgentUrl(payload.sig_agent);
+      if (!normPassportAgent || normPassportAgent !== expectedAgent) {
+        return null;
+      }
+    }
+
+    const cnf = isRecord(payload.cnf) ? payload.cnf : null;
+    if (!cnf || !isRecord(cnf.jwk)) return null;
+
+    const parsedJwk = PublicJwkSchema.safeParse(cnf.jwk);
+    if (!parsedJwk.success) return null;
+
+    const jwkObj = parsedJwk.data as unknown as Record<string, unknown>;
+    const thumbprint = computeJwkThumbprintSync(jwkObj);
+    const cnfKid = typeof cnf.jwk.kid === "string" && cnf.jwk.kid.trim() ? cnf.jwk.kid.trim() : thumbprint;
+
+    if (cnfKid !== requiredKid && thumbprint !== requiredKid) {
+      return null;
+    }
+
+    if (typeof cnf.jkt === "string" && cnf.jkt !== thumbprint) {
+      return null;
+    }
+
+    const fallbackScheme = trusted.issuerConfig.schemes[0];
+    if (!fallbackScheme) return null;
+
+    const anchorId = typeof payload.anchor_id === "string" ? payload.anchor_id : null;
+    const sanction = compiledIndex.getPrincipalSanction(anchorId);
+    const isBlockedSanction = sanction?.action === "BLOCK";
+
+    const rawScore = typeof payload.score === "number" ? Math.max(0, Math.min(100, Math.round(payload.score))) : 75;
+    const rawAbuse = sanction ? sanction.abuseScore : typeof payload.abuse_score === "number" ? payload.abuse_score : 0;
+    const rawTier =
+      payload.tier === "TIER_1" || payload.tier === "TIER_2" || payload.tier === "TIER_3"
+        ? payload.tier
+        : rawScore >= 70
+          ? "TIER_2"
+          : "TIER_3";
+    const sybil =
+      payload.sybil_resistance === "HIGH" ||
+      payload.sybil_resistance === "MEDIUM" ||
+      payload.sybil_resistance === "LOW"
+        ? payload.sybil_resistance
+        : rawTier === "TIER_2"
+          ? "MEDIUM"
+          : "LOW";
+
+    const scheme =
+      typeof payload.passport_scheme === "string" && trusted.issuerConfig.schemes.includes(payload.passport_scheme)
+        ? payload.passport_scheme
+        : fallbackScheme;
+
+    const subStr = typeof payload.sub === "string" ? payload.sub : `stateless:${expectedAgent}`;
+    const slug =
+      subStr.replace(/^provider:/, "").replace(/[^a-z0-9-]+/gi, "-").toLowerCase().slice(0, 120) || "stateless-agent";
+
+    const provider: AgentBouncerPolicyBundle["providers"][number] = {
+      id: `stateless:${subStr}`.slice(0, 200),
+      slug,
+      name: typeof payload.agent_name === "string" ? payload.agent_name.slice(0, 200) : slug,
+      kind: "STATELESS_PASSPORT_AGENT",
+      tier: sanction ? "UNKNOWN" : rawTier,
+      status: isBlockedSanction ? "BANNED" : sanction ? "SUSPENDED" : "VERIFIED",
+      isTrusted: !sanction && (rawTier === "TIER_1" || rawTier === "TIER_2"),
+      isMultiTenant: payload.is_multi_tenant === true,
+      sybilResistance: sybil,
+      domainAgeDays:
+        typeof payload.domain_age_days === "number" ? Math.max(0, Math.trunc(payload.domain_age_days)) : null,
+      trustScore: sanction ? 0 : rawScore,
+      abuseScore: rawAbuse,
+      identityConfidence: rawScore,
+      securityPosture: 80,
+      signatureAgent: expectedAgent,
+      keys: [
+        {
+          kid: requiredKid,
+          jwk: parsedJwk.data,
+          alg: parsedJwk.data.alg ?? (parsedJwk.data.kty === "OKP" ? "EdDSA" : "ES256"),
+          notBefore: null,
+          expiresAt: typeof payload.exp === "number" ? new Date(payload.exp * 1000).toISOString() : null,
+        },
+      ],
+      passports: [
+        {
+          scheme,
+          assertionType: "STATELESS_CNF_JWK_PASSPORT",
+          issuer: trusted.issuerConfig.issuer,
+          status: sanction ? "SUSPENDED" : "ACTIVE",
+          subject: subStr,
+          humanId: typeof payload.human_id === "string" ? payload.human_id : null,
+          score: sanction ? 0 : rawScore,
+          expiresAt: typeof payload.exp === "number" ? new Date(payload.exp * 1000).toISOString() : null,
+          claims: {
+            popBound: true,
+            ...(anchorId ? { anchorId } : {}),
+          },
+        },
+      ],
+    };
+
+    return { provider, jwk: jwkObj, jwkThumbprint: thumbprint };
+  } catch {
+    return null;
+  }
 }
 
 export async function verifyHttpSignature(params: {
@@ -320,6 +498,7 @@ export async function verifyHttpSignature(params: {
   ucpResolver?: UcpDynamicProviderResolver;
 }): Promise<HttpSignatureResult> {
   const { bundle, payload, replayStore, ucpResolver } = params;
+  const compiledIndex = getCompiledBundleIndex(bundle);
 
   const headers = new Headers(payload.headers);
   const signature = payload.signature ?? headers.get("signature");
@@ -327,10 +506,10 @@ export async function verifyHttpSignature(params: {
   const rawSignatureAgent = payload.signatureAgent ?? headers.get("signature-agent");
   const rawUcpAgent = headers.get("ucp-agent");
 
-  const wbaAgent = normalizeSignatureAgent(rawSignatureAgent);
+  const wbaAgent = normalizeCanonicalAgentUrl(rawSignatureAgent);
   const ucpProfileUrl = parseUcpAgentHeader(rawUcpAgent);
   const ucpOrigin = ucpProfileUrl ? canonicalUcpOrigin(ucpProfileUrl) : null;
-  const ucpNormalizedAgent = ucpProfileUrl ? normalizeSignatureAgent(ucpProfileUrl) : null;
+  const ucpNormalizedAgent = ucpProfileUrl ? normalizeCanonicalAgentUrl(ucpProfileUrl) : null;
 
   const method = (payload.method ?? "GET").toUpperCase();
 
@@ -378,7 +557,6 @@ export async function verifyHttpSignature(params: {
 
   const sigBytesMap = parseSignatureBytesDictionary(signature);
 
-  // Prioritize entries matching expectedTag or UCP when UCP-Agent is present
   const orderedEntries = [...parsedEntries].sort((a, b) => {
     if (payload.expectedTag) {
       const aExp = a.tag === payload.expectedTag ? 1 : 0;
@@ -399,7 +577,7 @@ export async function verifyHttpSignature(params: {
     const outcome = await verifySingleEntry({
       entry,
       sigBytes: sigBytesMap.get(entry.label) ?? null,
-      bundle,
+      compiledIndex,
       payload,
       headers,
       method,
@@ -434,7 +612,7 @@ export async function verifyHttpSignature(params: {
 async function verifySingleEntry(params: {
   entry: ParsedSignatureEntry;
   sigBytes: Uint8Array | null;
-  bundle: AgentBouncerPolicyBundle;
+  compiledIndex: CompiledBundleIndex;
   payload: VerifyPayloadOptions;
   headers: Headers;
   method: string;
@@ -448,7 +626,7 @@ async function verifySingleEntry(params: {
   const {
     entry,
     sigBytes,
-    bundle,
+    compiledIndex,
     payload,
     headers,
     method,
@@ -466,6 +644,9 @@ async function verifySingleEntry(params: {
     (entry.label === "sig-ucp" ||
       (entry.tag !== null && SUPPORTED_UCP_TAGS.has(entry.tag)) ||
       (entry.tag === null && !wbaAgent));
+
+  const isPaymentAgentTag = entry.tag !== null && SUPPORTED_PAYMENT_AGENT_TAGS.has(entry.tag);
+  const isVisaTap = entry.tag === "agent-browser-auth" || entry.tag === "agent-payer-auth";
 
   const effectiveAgent = isUcpCandidate ? (ucpOrigin ?? ucpNormalizedAgent) : (wbaAgent ?? ucpOrigin);
   const effectiveTag = entry.tag ?? (isUcpCandidate ? "ucp-rest-request" : null);
@@ -491,7 +672,16 @@ async function verifySingleEntry(params: {
     });
   }
 
-  // Web Bot Auth strictly requires `expires`; UCP allows `created` alone (with 300s max age window)
+  if (compiledIndex.isKeyRevoked(effectiveAgent, keyid)) {
+    return failure("key_revoked", "Signing key has been revoked.", {
+      signature: "unknown",
+      timestamp: "unknown",
+      replay: "unknown",
+      provider: "blocked",
+      policy: "blocked",
+    });
+  }
+
   if (!isUcpCandidate && entry.expires === null) {
     return failure("malformed_signature_input", "Signature-Input does not match the supported signature profile.", {
       signature: "invalid",
@@ -503,7 +693,8 @@ async function verifySingleEntry(params: {
     });
   }
 
-  const expires = entry.expires ?? created + MAX_WINDOW_SECONDS;
+  const maxWindowSeconds = isVisaTap ? VISA_TAP_MAX_WINDOW_SECONDS : DEFAULT_MAX_WINDOW_SECONDS;
+  const expires = entry.expires ?? created + DEFAULT_MAX_WINDOW_SECONDS;
   const nowSeconds = Math.floor(Date.now() / 1000);
 
   if (created > nowSeconds + CLOCK_SKEW_SECONDS) {
@@ -526,8 +717,8 @@ async function verifySingleEntry(params: {
     });
   }
 
-  if (expires - created > MAX_WINDOW_SECONDS) {
-    return failure("window_too_long", "Signature validity window exceeds 300 seconds.", {
+  if (expires - created > maxWindowSeconds) {
+    return failure("window_too_long", `Signature validity window exceeds ${maxWindowSeconds} seconds.`, {
       signature: "unknown",
       timestamp: "window_too_long",
       replay: "unknown",
@@ -536,52 +727,66 @@ async function verifySingleEntry(params: {
     });
   }
 
-  const projectKey = !isUcpCandidate
-    ? (bundle.projectKeys.find(
-        (candidate) =>
-          candidate.kid === keyid && normalizeSignatureAgent(candidate.signatureAgent) === wbaAgent,
-      ) ?? null)
-    : null;
+  const indexedProjectKey = !isUcpCandidate ? compiledIndex.findProjectKey(wbaAgent, keyid) : null;
+  const projectKey = indexedProjectKey?.projectKey ?? null;
 
   let provider: AgentBouncerPolicyBundle["providers"][number] | null = null;
   let providerKey: AgentBouncerPolicyBundle["providers"][number]["keys"][number] | null = null;
+  let cachedVerifierGetter: ((alg?: string | null) => ReturnType<typeof loadPublicJwkVerifier>) | null =
+    indexedProjectKey?.getVerifier ?? null;
+  let resolvedThumbprint: string | null = indexedProjectKey?.jwkThumbprint ?? null;
+  let resolvedViaStatelessPassport = false;
 
   if (!projectKey) {
-    const candidateAgents = new Set<string>();
+    const candidateAgents: string[] = [];
     if (isUcpCandidate) {
-      if (ucpOrigin) candidateAgents.add(ucpOrigin);
-      if (ucpNormalizedAgent) candidateAgents.add(ucpNormalizedAgent);
+      if (ucpOrigin) candidateAgents.push(ucpOrigin);
+      if (ucpNormalizedAgent && ucpNormalizedAgent !== ucpOrigin) candidateAgents.push(ucpNormalizedAgent);
     } else if (wbaAgent) {
-      candidateAgents.add(wbaAgent);
+      candidateAgents.push(wbaAgent);
     }
 
-    provider =
-      bundle.providers.find((cand) => {
-        const normCand = normalizeSignatureAgent(cand.signatureAgent);
-        const candOrigin = normCand ? canonicalUcpOrigin(normCand) : null;
-        const agentMatches =
-          (normCand !== null && candidateAgents.has(normCand)) ||
-          (isUcpCandidate && candOrigin !== null && candidateAgents.has(candOrigin));
-        return agentMatches && cand.keys.some((k) => k.kid === keyid);
-      }) ?? null;
+    const indexedProvider = compiledIndex.findProviderKey(candidateAgents, keyid, isUcpCandidate);
+    if (indexedProvider) {
+      provider = indexedProvider.provider;
+      providerKey = indexedProvider.key;
+      cachedVerifierGetter = indexedProvider.getVerifier;
+      resolvedThumbprint = indexedProvider.jwkThumbprint;
+    }
 
-    providerKey = provider?.keys.find((key) => key.kid === keyid) ?? null;
-
-    // Dynamic UCP-Agent fallback (for Google ucp.goog or allowlisted UCP profiles)
     if (!providerKey && isUcpCandidate && ucpProfileUrl && ucpResolver?.isEnabled()) {
       const resolvedUcpProvider = await ucpResolver.resolveProvider(ucpProfileUrl, keyid);
       const matchedKey = resolvedUcpProvider?.keys.find((k) => k.kid === keyid) ?? null;
       if (resolvedUcpProvider && matchedKey) {
         provider = resolvedUcpProvider;
         providerKey = matchedKey;
+        const jwkRec = matchedKey.jwk as unknown as Record<string, unknown>;
+        resolvedThumbprint = computeJwkThumbprintSync(jwkRec);
+        cachedVerifierGetter = (alg) => loadPublicJwkVerifier(jwkRec, alg);
+      }
+    }
+
+    if (!providerKey && wbaAgent) {
+      const expectedHost = new URL(payload.url).host.toLowerCase();
+      const stateless = await tryResolveStatelessPassportKey({
+        headers,
+        compiledIndex,
+        expectedAgent: wbaAgent,
+        requiredKid: keyid,
+        expectedHost,
+      });
+      if (stateless) {
+        provider = stateless.provider;
+        providerKey = stateless.provider.keys[0] ?? null;
+        resolvedThumbprint = stateless.jwkThumbprint;
+        cachedVerifierGetter = (alg) => loadPublicJwkVerifier(stateless.jwk, alg);
+        resolvedViaStatelessPassport = true;
       }
     }
   }
 
   if (!projectKey && !providerKey) {
-    const mismatchedProjectKey = !isUcpCandidate
-      ? (bundle.projectKeys.find((candidate) => candidate.kid === keyid) ?? null)
-      : null;
+    const mismatchedProjectKey = !isUcpCandidate ? compiledIndex.findAnyProjectKeyByKid(keyid) : null;
     if (mismatchedProjectKey) {
       return failure(
         "signature_agent_mismatch",
@@ -634,7 +839,7 @@ async function verifySingleEntry(params: {
     });
   }
 
-  if (!sigBytes) {
+  if (!sigBytes || !cachedVerifierGetter || !resolvedThumbprint) {
     return failure("bad_signature", "Signature verification failed.", {
       signature: "invalid",
       timestamp: "valid",
@@ -644,8 +849,6 @@ async function verifySingleEntry(params: {
       policy: "blocked",
     });
   }
-
-  const resolvedJwk = (projectKey ? projectKey.publicJwk : providerKey!.jwk) as Record<string, unknown>;
 
   try {
     const verifyHeaders = new Headers(headers);
@@ -685,7 +888,7 @@ async function verifySingleEntry(params: {
     baseLines.push(`"@signature-params": ${entry.canonicalSigParams}`);
     const sigBaseBytes = new TextEncoder().encode(baseLines.join("\n"));
 
-    const verifier = loadPublicJwkVerifier(resolvedJwk, entry.alg);
+    const verifier = cachedVerifierGetter(entry.alg);
     if (!verifier.verify(sigBaseBytes, sigBytes)) {
       throw new Error("crypto_mismatch");
     }
@@ -702,7 +905,7 @@ async function verifySingleEntry(params: {
 
   const methodHasBody = method === "POST" || method === "PUT" || method === "PATCH";
   const requiresComputedBodyDigest =
-    projectKey || isUcpCandidate
+    projectKey || isUcpCandidate || entry.tag === "agent-payer-auth" || entry.tag === "agent-pay-auth"
       ? methodHasBody || payload.bodyPresent === true || headers.has("content-digest") || covered.includes("content-digest")
       : headers.has("content-digest") || covered.includes("content-digest");
 
@@ -734,13 +937,23 @@ async function verifySingleEntry(params: {
           "@path",
           ...(requiresComputedBodyDigest ? ["content-digest"] : []),
         ]
-      : [
-          "@authority",
-          "signature-agent",
-          ...(requiresComputedBodyDigest ? ["content-digest"] : []),
-        ];
+      : isPaymentAgentTag
+        ? [
+            "@authority",
+            ...(covered.includes("@path") || covered.includes("@request-target") ? [] : ["@path"]),
+            ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+          ]
+        : [
+            "@authority",
+            "signature-agent",
+            ...(requiresComputedBodyDigest ? ["content-digest"] : []),
+          ];
 
-  const missingComponents = requiredComponents.filter((component) => !covered.includes(component));
+  const missingComponents = requiredComponents.filter((component) => {
+    if (component === "@path" && covered.includes("@request-target")) return false;
+    return !covered.includes(component);
+  });
+
   if (missingComponents.length > 0) {
     return failure("weak_signature_profile", `Signature does not cover: ${missingComponents.join(", ")}`, {
       signature: "valid",
@@ -754,7 +967,8 @@ async function verifySingleEntry(params: {
 
   const tagAllowed = isUcpCandidate
     ? effectiveTag !== null && (SUPPORTED_UCP_TAGS.has(effectiveTag) || SUPPORTED_WBA_TAGS.has(effectiveTag))
-    : effectiveTag !== null && SUPPORTED_WBA_TAGS.has(effectiveTag);
+    : effectiveTag !== null &&
+      (SUPPORTED_WBA_TAGS.has(effectiveTag) || SUPPORTED_PAYMENT_AGENT_TAGS.has(effectiveTag));
 
   if (!tagAllowed || !effectiveTag) {
     return failure("unsupported_tag", "Signature tag is missing or unsupported.", {
@@ -779,12 +993,12 @@ async function verifySingleEntry(params: {
   }
 
   const replayAccepted = await replayStore.consume(
-    signatureDigest(`jwk:${effectiveAgent}:${keyid}`, sigBytes),
+    signatureDigest(`jwk:${effectiveAgent}:${keyid}`, sigBytes, entry.nonce),
     new Date((expires + CLOCK_SKEW_SECONDS) * 1000),
   );
 
   if (!replayAccepted) {
-    return failure("replay_detected", "This signature has already been used.", {
+    return failure("replay_detected", "This signature or nonce has already been used.", {
       signature: "valid",
       timestamp: "valid",
       replay: "detected",
@@ -795,6 +1009,8 @@ async function verifySingleEntry(params: {
   }
 
   let protocol: "web-bot-auth" | "google_ucp" | "ucp" = "web-bot-auth";
+  let subProtocol: SignatureSubProtocol = "web-bot-auth";
+
   if (isUcpCandidate) {
     let isGoogle = false;
     try {
@@ -803,20 +1019,37 @@ async function verifySingleEntry(params: {
       isGoogle = false;
     }
     protocol = isGoogle ? "google_ucp" : "ucp";
+    subProtocol = protocol;
+  } else if (isVisaTap) {
+    subProtocol = "visa_tap";
+  } else if (effectiveTag === "agent-pay-auth") {
+    subProtocol = "mastercard_agent_pay";
+  } else if (effectiveTag === "wimse-http-sig") {
+    subProtocol = "wimse";
+  } else if (effectiveTag === "aauth") {
+    subProtocol = "aauth";
   }
+
+  const signatureSha256 = createHash("sha256").update(sigBytes).digest("hex");
 
   return {
     status: "valid",
     protocol,
+    subProtocol,
     provider,
     projectKey,
     signatureAgent: effectiveAgent,
     ucpProfileUrl,
     keyid,
+    jwkThumbprint: resolvedThumbprint,
     tag: effectiveTag,
+    nonce: entry.nonce,
     contentDigest: payload.bodyDigest ?? null,
     contentDigestCovered: covered.includes("content-digest") && Boolean(payload.bodyDigest),
     created,
     expires,
+    rawSignatureInput: `${entry.label}=${entry.canonicalSigParams}`,
+    signatureSha256,
+    resolvedViaStatelessPassport,
   };
 }

@@ -196,10 +196,6 @@ export function createConstantTimeTokenMatcher(tokens: readonly string[]): (cand
   };
 }
 
-/**
- * Verifies OpenAI / Stripe / Meta Agentic Commerce Protocol (ACP 2026-04-17) requests.
- * Supports both merchant-issued opaque ACP Bearer tokens and OAuth 2.1 JWTs with `API-Version`.
- */
 export function createAcpPassportVerifier(options: AcpVerificationOptions = {}): CustomPassportVerifier {
   const allowedVersions = new Set(options.supportedApiVersions ?? DEFAULT_ACP_VERSIONS);
   const matchBearer = createConstantTimeTokenMatcher(options.bearerTokens ?? []);

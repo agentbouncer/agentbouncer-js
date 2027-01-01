@@ -6,26 +6,46 @@ import { collectInMemorySignatureHeaders } from "./headers.js";
 import { verifyLocally } from "./local-verifier.js";
 import { MemoryPolicySnapshotStore } from "./memory-snapshot-store.js";
 import { extractClientIp, MemoryRateLimitStore, type AgentBouncerRateLimitStore } from "./rate-limit.js";
+import { createAuditReceiptV2, type SignedAuditReceiptV2 } from "./receipts.js";
 import { MemoryReplayStore } from "./replay-store.js";
 import { TelemetryBuffer } from "./telemetry.js";
 import type {
   AgentBouncerClientOptions,
   AgentBouncerPolicyBundleSnapshot,
   AgentBouncerVerificationResult,
+  CreateStepUpApprovalOptions,
   CustomPassportVerifier,
   ReportAgentFeedbackOptions,
   ReportAgentFeedbackResult,
+  ReportThreatSignalOptions,
+  ReportThreatSignalResult,
+  StepUpApprovalChallenge,
+  StepUpApprovalPollResult,
   VerifyRequestOptions,
 } from "./types.js";
 import { UcpProfileResolver } from "./ucp-resolver.js";
 import { createAcpPassportVerifier, createConstantTimeTokenMatcher } from "./verifiers.js";
 
-const SDK_VERSION = "1.2.1";
+const SDK_VERSION = "1.3.0";
+
+const MANDATE_PASSTHROUGH_HEADERS = [
+  "agent-intent-mandate",
+  "verifiable-intent",
+  "transaction-token",
+  "txn-token",
+] as const;
 
 type LocalBlockedIpEntry = {
   expiresAtMs: number;
   blockedAtMs: number;
   bundleSequence: bigint;
+};
+
+export type PendingStepUpEntry = {
+  stepUpCode: string;
+  approvalUrl: string;
+  expiresAt: string;
+  expiresAtMs: number;
 };
 
 function extractBearer(value: string | null): string | null {
@@ -56,6 +76,17 @@ function targetUrl(request: Request, explicit: string | undefined, publicOrigin:
   return new URL(publicOrigin).origin + incoming.pathname + incoming.search;
 }
 
+function collectVerificationAndMandateHeaders(requestHeaders: Headers): Headers {
+  const merged = new Headers(collectInMemorySignatureHeaders(requestHeaders));
+  for (const name of MANDATE_PASSTHROUGH_HEADERS) {
+    const val = requestHeaders.get(name);
+    if (val !== null && !merged.has(name)) {
+      merged.set(name, val);
+    }
+  }
+  return merged;
+}
+
 export class AgentBouncer {
   private readonly bundleManager: PolicyBundleManager;
   private readonly telemetry: TelemetryBuffer | null;
@@ -66,6 +97,7 @@ export class AgentBouncer {
   private readonly acpTokenMatcher: (token: string | null) => boolean;
   private readonly acpEnabled: boolean;
   private readonly localBlockedIps = new Map<string, LocalBlockedIpEntry>();
+  private readonly pendingStepUps = new Map<string, PendingStepUpEntry>();
   private readonly controlPlane: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private closed = false;
@@ -113,6 +145,8 @@ export class AgentBouncer {
       projectId: options.projectId,
       bundleIssuer: options.bundleIssuer ?? controlPlane,
       bundleUrl: `${controlPlane}/api/v1/policy-bundle`,
+      threatDeltaUrl: `${controlPlane}/api/v1/threats/delta`,
+      threatDeltaIntervalMs: options.threatDeltaIntervalMs ?? 15_000,
       trustedBundlePublicKeys: options.trustedBundlePublicKeys,
       snapshotStore: options.snapshotStore ?? new MemoryPolicySnapshotStore(),
       syncMode: options.syncMode ?? "background",
@@ -153,6 +187,10 @@ export class AgentBouncer {
     await this.bundleManager.refresh();
   }
 
+  async refreshThreatDelta() {
+    await this.bundleManager.refreshThreatDelta();
+  }
+
   getPolicyBundleSnapshot(): AgentBouncerPolicyBundleSnapshot {
     if (this.closed) {
       throw new Error("agentbouncer_closed");
@@ -169,11 +207,183 @@ export class AgentBouncer {
     };
   }
 
+  getPendingStepUpInternal(operationKey: string): PendingStepUpEntry | null {
+    const entry = this.pendingStepUps.get(operationKey);
+    if (!entry) return null;
+    if (entry.expiresAtMs <= Date.now()) {
+      this.pendingStepUps.delete(operationKey);
+      return null;
+    }
+    return entry;
+  }
+
+  setPendingStepUpInternal(operationKey: string, entry: PendingStepUpEntry) {
+    if (this.pendingStepUps.size >= 10_000) {
+      const now = Date.now();
+      for (const [k, v] of this.pendingStepUps) {
+        if (v.expiresAtMs <= now) this.pendingStepUps.delete(k);
+      }
+      if (this.pendingStepUps.size >= 10_000) {
+        const oldest = this.pendingStepUps.keys().next().value;
+        if (oldest !== undefined) this.pendingStepUps.delete(oldest);
+      }
+    }
+    this.pendingStepUps.set(operationKey, entry);
+  }
+
+  deletePendingStepUpInternal(operationKey: string) {
+    this.pendingStepUps.delete(operationKey);
+  }
+
+  async createStepUpApproval(options: CreateStepUpApprovalOptions): Promise<StepUpApprovalChallenge> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const v = options.verification;
+    const payload = {
+      tool: options.tool,
+      jcsArgumentsSha256: options.jcsArgumentsSha256,
+      actionSummary: options.actionSummary ?? null,
+      amountMinor: options.amountMinor != null ? String(options.amountMinor) : null,
+      currency: options.currency ?? null,
+      cartDigestSha256: options.cartDigestSha256 ?? null,
+      merchantOrigin: options.merchantOrigin ?? this.options.publicOrigin ?? null,
+      runnerSignatureAgent: v?.identityLayers?.runner.signatureAgent ?? v?.agent?.signatureAgent ?? null,
+      runnerKeyId: v?.identityLayers?.runner.keyId ?? v?.agent?.keyid ?? null,
+      runnerJwkThumbprint: v?.identityLayers?.runner.jwkThumbprint ?? v?.callerProof?.jwkThumbprint ?? null,
+      ttlSeconds: options.ttlSeconds,
+    };
+
+    const response = await this.fetchImpl(`${this.controlPlane}/api/v1/step-up/create`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        authorization: `Bearer ${this.options.apiKey.trim()}`,
+        "user-agent": `@agentbouncer/sdk/${SDK_VERSION}`,
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: AbortSignal.timeout(6_000),
+    });
+
+    const body = (await response.json().catch(() => null)) as
+      | (StepUpApprovalChallenge & { error?: string })
+      | null;
+
+    if (!response.ok || !body?.ok || !body.stepUpCode || !body.approvalUrl) {
+      throw new Error(body?.error ?? `step_up_create_failed:${response.status}`);
+    }
+
+    return body;
+  }
+
+  async pollStepUpApproval(
+    stepUpCode: string,
+    options?: { consume?: boolean },
+  ): Promise<StepUpApprovalPollResult> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const consumeQs = options?.consume ? "?consume=1" : "";
+    const response = await this.fetchImpl(
+      `${this.controlPlane}/api/v1/step-up/${encodeURIComponent(stepUpCode)}/status${consumeQs}`,
+      {
+        method: "GET",
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${this.options.apiKey.trim()}`,
+          "user-agent": `@agentbouncer/sdk/${SDK_VERSION}`,
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+
+    const body = (await response.json().catch(() => null)) as
+      | (StepUpApprovalPollResult & { error?: string })
+      | null;
+
+    if (!response.ok || !body?.ok) {
+      throw new Error(body?.error ?? `step_up_poll_failed:${response.status}`);
+    }
+
+    return body;
+  }
+
+  createAuditReceipt(params: {
+    verification: AgentBouncerVerificationResult;
+    tool: string;
+    argumentsPayload: unknown;
+    mcpMethod?: string;
+    idempotencyKey?: string | null;
+    merchantOrigin?: string | null;
+    signingPrivateJwk?: Record<string, unknown> | null;
+  }): SignedAuditReceiptV2 {
+    const v = params.verification;
+    const layers = v.identityLayers ?? {
+      runner: {
+        kind: "unverified",
+        runnerId: v.provider?.id ?? null,
+        slug: v.provider?.slug ?? null,
+        signatureAgent: v.agent?.signatureAgent ?? null,
+        keyId: v.agent?.keyid ?? null,
+        jwkThumbprint: v.callerProof?.jwkThumbprint ?? null,
+        protocol: v.request?.protocol ?? null,
+        isMultiTenantPlatform: Boolean(v.provider?.isMultiTenant),
+        runnerTier: "UNVERIFIED",
+        securityPosture: 0,
+      },
+      principal: {
+        kind: "anonymous",
+        anchorId: null,
+        issuer: null,
+        subject: null,
+        domainAgeDays: null,
+        sybilResistance: "NONE",
+        principalTrustScore: 0,
+        principalAbuseScore: 0,
+        sanctioned: false,
+      },
+      intentMandate: {
+        present: false,
+        verified: false,
+        kind: null,
+        mandateId: null,
+        mandateTokenSha256: null,
+        popBoundToRunner: false,
+        constraints: null,
+        constraintCheck: "not_applicable",
+        violationReason: null,
+      },
+    };
+
+    return createAuditReceiptV2({
+      decisionId: v.decisionId ?? null,
+      issuedAt: v.verifiedAt,
+      merchantOrigin: params.merchantOrigin ?? this.options.publicOrigin ?? null,
+      protocol: v.request?.protocol ?? "unverified",
+      mcpMethod: params.mcpMethod ?? "tools/call",
+      tool: params.tool,
+      idempotencyKey: params.idempotencyKey ?? null,
+      argumentsPayload: params.argumentsPayload,
+      contentDigest: v.request?.contentDigest ?? null,
+      contentDigestCovered: v.request?.contentDigestCovered ?? false,
+      identityLayers: layers,
+      callerSignatureInput: v.callerProof?.signatureInput ?? null,
+      callerSignatureSha256: v.callerProof?.signatureSha256 ?? null,
+      bundleId: v.snapshot?.bundleId ?? null,
+      bundleSha256: v.snapshot?.bundleSha256 ?? null,
+      signingPrivateJwk: params.signingPrivateJwk ?? this.options.receiptSigningJwk ?? null,
+    });
+  }
+
   private resolveOAuthUserToken(rawBearer: string | null, headers: Headers): string | null {
     if (!rawBearer) return null;
     if (this.acpEnabled) {
       if (this.acpTokenMatcher(rawBearer)) {
-        // Matched configured opaque ACP Bearer token -> do not pass to JWT OAuth verifier
         return null;
       }
       if (
@@ -181,7 +391,6 @@ export class AgentBouncer {
         (this.options.acp?.bearerTokens?.length ?? 0) > 0 &&
         rawBearer.split(".").length !== 3
       ) {
-        // Non-JWT opaque token on an ACP request -> let ACP verifier return invalid_passport_acp
         return null;
       }
     }
@@ -299,6 +508,7 @@ export class AgentBouncer {
       anonLimit,
       rlOverride?.verifiedMaxRequestsPerIp ?? bundleDdos?.verifiedMaxRequestsPerIp ?? 300,
     );
+    const principalLimit = rlOverride?.maxRequestsPerPrincipal ?? null;
     const autoBlockMinutes = bundleDdos?.autoBlockMinutes ?? 0;
 
     const clientIp =
@@ -346,8 +556,6 @@ export class AgentBouncer {
       }
     }
 
-    // If request presents cryptographic RFC 9421 headers (e.g. Google UCP sig-ucp from shared egress IPs),
-    // evaluate signature first so verified TIER_1 platforms never suffer false 429s or IP auto-bans.
     const hasCandidateSignature =
       options.request.headers.has("signature") && options.request.headers.has("signature-input");
 
@@ -371,11 +579,17 @@ export class AgentBouncer {
         });
       }
     }
+
     const enforceFailedCandidateLimits = async (): Promise<AgentBouncerVerificationResult | null> => {
       if (!ddosEnabled || !clientIp || !hasCandidateSignature) return null;
       const ceilRes = await this.rateLimitStore.consume(`ceil:${clientIp}`, ceilingLimit, windowMs);
       if (!ceilRes.allowed) {
-        this.reportBlockedIp(clientIp, "rate_limit_ceiling_exceeded", autoBlockMinutes, snapshot.bundle.bundleSequence);
+        this.reportBlockedIp(
+          clientIp,
+          "rate_limit_ceiling_exceeded",
+          autoBlockMinutes,
+          snapshot.bundle.bundleSequence,
+        );
         return record({
           verified: false,
           allowed: false,
@@ -386,7 +600,12 @@ export class AgentBouncer {
       }
       const anonRes = await this.rateLimitStore.consume(`anon:${clientIp}`, anonLimit, windowMs);
       if (!anonRes.allowed) {
-        this.reportBlockedIp(clientIp, "unverified_rate_limit_exceeded", autoBlockMinutes, snapshot.bundle.bundleSequence);
+        this.reportBlockedIp(
+          clientIp,
+          "unverified_rate_limit_exceeded",
+          autoBlockMinutes,
+          snapshot.bundle.bundleSequence,
+        );
         return record({
           verified: false,
           allowed: false,
@@ -397,6 +616,7 @@ export class AgentBouncer {
       }
       return null;
     };
+
     let digest;
 
     try {
@@ -455,15 +675,42 @@ export class AgentBouncer {
       payload: {
         url,
         method: options.request.method,
-        headers: collectInMemorySignatureHeaders(options.request.headers),
+        headers: collectVerificationAndMandateHeaders(options.request.headers),
         bodyPresent: options.request.body !== null,
         bodyDigest: digest.valid === true ? digest.contentDigest : null,
         action: options.action ?? null,
         tool: options.tool ?? null,
         expectedTag: options.expectedTag ?? null,
         userToken,
+        requestedAmountMinor: options.requestedAmountMinor,
+        requestedCurrency: options.requestedCurrency,
+        requestedCartDigestSha256: options.requestedCartDigestSha256,
+        requestedArgumentsSha256: options.requestedArgumentsSha256,
       },
     });
+
+    if (ddosEnabled && principalLimit !== null && principalLimit > 0 && result.verified) {
+      const anchorId = result.identityLayers?.principal.anchorId ?? null;
+      const isMultiTenantRunner = result.identityLayers?.runner.isMultiTenantPlatform === true;
+      const principalBucket = anchorId
+        ? `prin:${anchorId}`
+        : isMultiTenantRunner
+          ? `anon_cloud:${result.identityLayers?.runner.slug ?? "cloud"}:${clientIp ?? "shared"}`
+          : null;
+
+      if (principalBucket) {
+        const prinDecision = await this.rateLimitStore.consume(principalBucket, principalLimit, windowMs);
+        if (!prinDecision.allowed) {
+          return record({
+            ...result,
+            allowed: false,
+            reason: "rate_limit_exceeded",
+            retryAfterSeconds: prinDecision.retryAfterSeconds,
+            checks: { ...result.checks, rateLimit: "exceeded", policy: "blocked" },
+          });
+        }
+      }
+    }
 
     const isVerifiedTier1GreenCorridor = result.verified && result.provider?.tier === "TIER_1";
 
@@ -571,15 +818,48 @@ export class AgentBouncer {
       payload: {
         url,
         method: options.request.method,
-        headers: collectInMemorySignatureHeaders(options.request.headers),
+        headers: collectVerificationAndMandateHeaders(options.request.headers),
         bodyPresent: options.request.body !== null,
         bodyDigest: verifiedDigest,
         action: options.action ?? null,
         tool: options.tool ?? null,
         expectedTag: options.expectedTag ?? null,
         userToken,
+        requestedAmountMinor: options.requestedAmountMinor,
+        requestedCurrency: options.requestedCurrency,
+        requestedCartDigestSha256: options.requestedCartDigestSha256,
+        requestedArgumentsSha256: options.requestedArgumentsSha256,
       },
     });
+
+    const rlOverride = this.options.rateLimit;
+    const bundleDdos = snapshot.bundle.project.ddos;
+    const ddosEnabled = rlOverride !== undefined ? true : (bundleDdos?.enabled ?? false);
+    const principalLimit = rlOverride?.maxRequestsPerPrincipal ?? null;
+    const windowMs = rlOverride?.windowMs ?? (bundleDdos?.windowSeconds ?? 60) * 1000;
+
+    if (ddosEnabled && principalLimit !== null && principalLimit > 0 && result.verified) {
+      const anchorId = result.identityLayers?.principal.anchorId ?? null;
+      const isMultiTenantRunner = result.identityLayers?.runner.isMultiTenantPlatform === true;
+      const principalBucket = anchorId
+        ? `prin:${anchorId}`
+        : isMultiTenantRunner
+          ? `anon_cloud:${result.identityLayers?.runner.slug ?? "cloud"}:batch`
+          : null;
+
+      if (principalBucket) {
+        const prinDecision = await this.rateLimitStore.consume(principalBucket, principalLimit, windowMs);
+        if (!prinDecision.allowed) {
+          return this.record({
+            ...result,
+            allowed: false,
+            reason: "rate_limit_exceeded",
+            retryAfterSeconds: prinDecision.retryAfterSeconds,
+            checks: { ...result.checks, rateLimit: "exceeded", policy: "blocked" },
+          });
+        }
+      }
+    }
 
     const monitorOnly = snapshot.bundle.project.policyMode === "MONITOR_ONLY";
     const wouldBlock = !result.allowed;
@@ -643,12 +923,14 @@ export class AgentBouncer {
       decisionId: options.decisionId ?? v?.decisionId ?? null,
       providerId: options.providerId ?? v?.provider?.id ?? null,
       providerSlug: options.providerSlug ?? v?.provider?.slug ?? v?.agent?.providerSlug ?? null,
+      principalAnchorId: v?.identityLayers?.principal.anchorId ?? null,
       userId: options.userId ?? v?.oauth?.sub ?? primaryPassport?.humanId ?? null,
       signal: options.signal ?? null,
       rating: options.rating ?? null,
       action: options.action ?? v?.request?.action ?? null,
       tool: options.tool ?? v?.request?.tool ?? null,
       reason: options.reason ?? null,
+      callerProof: v?.callerProof ?? undefined,
       passport: primaryPassport
         ? {
             scheme: primaryPassport.scheme,
@@ -685,7 +967,67 @@ export class AgentBouncer {
     return body;
   }
 
-  /** Send buffered telemetry without closing the client. Rejects on delivery failure. */
+  async reportThreatSignal(options: ReportThreatSignalOptions): Promise<ReportThreatSignalResult> {
+    if (this.closed) {
+      throw new Error("agentbouncer_closed");
+    }
+
+    const v = options.verification;
+    const payload = {
+      category: options.category,
+      severity: options.severity ?? "high",
+      decisionId: v?.decisionId ?? null,
+      receiptId: options.receiptId ?? null,
+      receiptJws: options.receiptJws ?? null,
+      providerId: v?.provider?.id ?? null,
+      targetSignatureAgent:
+        options.targetSignatureAgent ??
+        v?.identityLayers?.runner.signatureAgent ??
+        v?.agent?.signatureAgent ??
+        null,
+      targetKeyId:
+        options.targetKeyId ??
+        v?.identityLayers?.runner.keyId ??
+        v?.agent?.keyid ??
+        null,
+      targetPrincipalAnchorId:
+        options.targetPrincipalAnchorId ??
+        v?.identityLayers?.principal.anchorId ??
+        null,
+      targetMandateId:
+        options.targetMandateId ??
+        v?.identityLayers?.intentMandate.mandateId ??
+        null,
+      tool: options.tool ?? v?.request?.tool ?? null,
+      reason: options.reason ?? null,
+      callerProof: v?.callerProof ?? undefined,
+      httpProof: options.httpProof ?? undefined,
+    };
+
+    const response = await this.fetchImpl(`${this.controlPlane}/api/v1/threats/report`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        authorization: `Bearer ${this.options.apiKey.trim()}`,
+        "user-agent": `@agentbouncer/sdk/${SDK_VERSION}`,
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    const body = (await response.json().catch(() => null)) as
+      | (ReportThreatSignalResult & { error?: string })
+      | null;
+
+    if (!response.ok || !body?.ok) {
+      throw new Error(body?.error ?? `threat_report_failed:${response.status}`);
+    }
+
+    return body;
+  }
+
   async flushTelemetry(): Promise<void> {
     if (this.closed) {
       throw new Error("agentbouncer_closed");

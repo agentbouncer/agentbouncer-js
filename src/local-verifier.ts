@@ -4,6 +4,7 @@ import type { AgentBouncerPolicyBundle } from "./bundle-types.js";
 import type { HttpSignatureResult } from "./http-signature.js";
 import { verifyHttpSignature } from "./http-signature.js";
 import { verifyLocalOAuthToken } from "./local-oauth.js";
+import { resolveThreeLayerIdentity } from "./mandates.js";
 import { resolveRequestPassports } from "./passports.js";
 import { evaluatePolicy } from "./policy.js";
 import type { AgentBouncerReplayStore } from "./replay-store.js";
@@ -83,23 +84,35 @@ export async function verifyLocally(params: {
   const verifiedPassports = passports.filter((item) => item.status === "verified");
   const verifiedPassportSchemes = verifiedPassports.map((item) => item.scheme);
 
-const TIER_2_RUNTIME_SCHEMES = new Set([
+  const identityLayers = await resolveThreeLayerIdentity({
+    bundle,
+    signature,
+    oauth,
+    verifiedPassports,
+    headers,
+    url: payload.url,
+    tool: payload.tool ?? null,
+    requestedAmountMinor: payload.requestedAmountMinor,
+    requestedCurrency: payload.requestedCurrency,
+    requestedCartDigestSha256: payload.requestedCartDigestSha256,
+    requestedArgumentsSha256: payload.requestedArgumentsSha256,
+  });
+
+  const TIER_2_RUNTIME_SCHEMES = new Set([
     "org_verified",
     "human_verified",
     "world_agentkit",
     "world_agent_pass",
-    "a2a_signed_card",
     "agentbouncer_passport",
     "enterprise_oidc",
     "spiffe",
     "mtls_client_cert",
     "skyfire_kya",
-    "ucp",
     "google_ucp",
     "acp",
   ]);
 
-const STANDALONE_IDENTITY_SCHEMES = new Set([
+  const STANDALONE_IDENTITY_SCHEMES = new Set([
     "agentbouncer_passport",
     "world_agentkit",
     "spiffe",
@@ -125,58 +138,72 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
     return passport.claims?.popBound === true;
   };
 
-  const hasTier2Passport = provider
+const combinedAbuseScore = Math.max(
+  provider?.abuseScore ?? 0,
+  identityLayers.principal.principalAbuseScore,
+);
+const allowPassportUpgrade = combinedAbuseScore < 50 && !identityLayers.principal.sanctioned;
+
+const hasTier2Passport =
+  allowPassportUpgrade &&
+  (provider
     ? verifiedPassports.some(canUpgradeSignedProvider)
-    : verifiedPassports.some((passport) => TIER_2_RUNTIME_SCHEMES.has(passport.scheme));
+    : verifiedPassports.some((passport) => TIER_2_RUNTIME_SCHEMES.has(passport.scheme)));
 
-  const standalonePassport =
-    verifiedPassports.find(
-      (passport) =>
-        STANDALONE_IDENTITY_SCHEMES.has(passport.scheme) &&
-        (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false) &&
-        (passport.scheme !== "acp" || passport.assertionType === "ACP_MERCHANT_TOKEN"),
-    ) ?? null;
+const standalonePassport =
+  allowPassportUpgrade
+    ? (verifiedPassports.find(
+        (passport) =>
+          STANDALONE_IDENTITY_SCHEMES.has(passport.scheme) &&
+          (passport.scheme !== "agentbouncer_passport" || passport.claims?.popBound === false) &&
+          (passport.scheme !== "acp" || passport.assertionType === "ACP_MERCHANT_TOKEN"),
+      ) ?? null)
+    : null;
 
-  const hasVerifiedAcpToken = verifiedPassports.some(
-    (p) => p.scheme === "acp" && p.assertionType === "ACP_MERCHANT_TOKEN",
-  );
+const hasVerifiedAcpToken =
+  allowPassportUpgrade &&
+  verifiedPassports.some((p) => p.scheme === "acp" && p.assertionType === "ACP_MERCHANT_TOKEN");
 
-  const maxPassportScore = verifiedPassports.reduce((max, passport) => Math.max(max, passport.score ?? 75), 0);
+const maxPassportScore = verifiedPassports.reduce((max, passport) => Math.max(max, passport.score ?? 75), 0);
 
-  const effectiveTier = provider
-    ? provider.tier === "TIER_3" && hasTier2Passport
+const effectiveTier = provider
+  ? provider.tier === "TIER_3" && hasTier2Passport
+    ? ("TIER_2" as const)
+    : provider.tier
+  : hasVerifiedAcpToken
+    ? ("TIER_1" as const)
+    : hasTier2Passport
       ? ("TIER_2" as const)
-      : provider.tier
-    : hasVerifiedAcpToken
-      ? ("TIER_1" as const)
-      : hasTier2Passport
-        ? ("TIER_2" as const)
-        : ("TIER_3" as const);
+      : ("TIER_3" as const);
 
-  const effectiveTrustScore = provider
+const effectiveTrustScore = provider
+  ? allowPassportUpgrade
     ? Math.max(provider.trustScore, hasTier2Passport ? Math.max(75, maxPassportScore) : 0)
-    : maxPassportScore;
+    : provider.trustScore
+  : allowPassportUpgrade
+    ? maxPassportScore
+    : 0;
 
-  const effectiveSignatureStatus =
-    signature.status === "absent" && standalonePassport !== null ? ("valid" as const) : signature.status;
+const effectiveSignatureStatus =
+  signature.status === "absent" && standalonePassport !== null ? ("valid" as const) : signature.status;
 
-  const effectiveSignatureProvider = provider
+const effectiveSignatureProvider = provider
+  ? {
+      id: provider.id,
+      tier: effectiveTier,
+      status: provider.status,
+      trustScore: effectiveTrustScore,
+      abuseScore: combinedAbuseScore,
+    }
+  : effectiveSignatureStatus === "valid" && !projectKey && standalonePassport
     ? {
-        id: provider.id,
+        id: `passport:${standalonePassport.scheme}:${standalonePassport.subject ?? "verified"}`,
         tier: effectiveTier,
-        status: provider.status,
+        status: "VERIFIED",
         trustScore: effectiveTrustScore,
-        abuseScore: provider.abuseScore,
+        abuseScore: combinedAbuseScore,
       }
-    : effectiveSignatureStatus === "valid" && !projectKey && standalonePassport
-      ? {
-          id: `passport:${standalonePassport.scheme}:${standalonePassport.subject ?? "verified"}`,
-          tier: effectiveTier,
-          status: "VERIFIED",
-          trustScore: effectiveTrustScore,
-          abuseScore: 0,
-        }
-      : null;
+    : null;
 
   const decision = invalidRuntimePassport
     ? {
@@ -192,6 +219,7 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
         tool: payload.tool ?? null,
         snapshotFresh,
         verifiedPassportSchemes,
+        identity: identityLayers,
         signature: {
           status: effectiveSignatureStatus,
           reason: signature.status === "invalid" || signature.status === "unavailable" ? signature.reason : undefined,
@@ -209,7 +237,7 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
 
   const detectedProtocol =
     signature.status === "valid"
-      ? signature.protocol
+      ? signature.subProtocol
       : verifiedPassportSchemes.includes("acp")
         ? "acp"
         : oauth.authenticated
@@ -219,6 +247,13 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
   const result: AgentBouncerVerificationResult = {
     decisionId: randomUUID(),
     passports,
+    identityLayers,
+    callerProof: {
+      signatureInput: signature.status === "valid" ? signature.rawSignatureInput : null,
+      signatureSha256: signature.status === "valid" ? signature.signatureSha256 : null,
+      jwkThumbprint: signature.status === "valid" ? signature.jwkThumbprint : null,
+      mandateTokenSha256: identityLayers.intentMandate.mandateTokenSha256,
+    },
     verified: effectiveSignatureStatus === "valid" || oauth.authenticated,
     allowed,
     reason: allowed ? null : decision.reason,
@@ -255,6 +290,14 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
               : verifiedPassportSchemes.length > 0
                 ? "verified"
                 : "presented",
+          }
+        : {}),
+      ...(identityLayers.intentMandate.present
+        ? {
+            mandate:
+              identityLayers.intentMandate.constraintCheck === "satisfied"
+                ? "verified"
+                : "invalid",
           }
         : {}),
       signature:
@@ -295,6 +338,9 @@ const STANDALONE_IDENTITY_SCHEMES = new Set([
           tier: effectiveTier,
           status: provider.status,
           trusted: provider.isTrusted || effectiveTier === "TIER_2",
+          isMultiTenant: identityLayers.runner.isMultiTenantPlatform,
+          sybilResistance: provider.sybilResistance,
+          domainAgeDays: provider.domainAgeDays,
           trustScore: effectiveTrustScore,
           abuseScore: provider.abuseScore,
           identityConfidence: provider.identityConfidence,

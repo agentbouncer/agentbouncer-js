@@ -20,6 +20,9 @@ export const AlgorithmSchema = z.enum([
   "EdDSA",
 ]);
 
+export const SybilResistanceSchema = z.enum(["NONE", "LOW", "MEDIUM", "HIGH"]);
+export type SybilResistanceLevel = z.infer<typeof SybilResistanceSchema>;
+
 const JwkCommon = {
   kid: z.string().min(1).max(300).optional(),
   alg: AlgorithmSchema.optional(),
@@ -86,6 +89,8 @@ const AllowRuleSchema = z.strictObject({
   projectKeyScopes: StringList.default([]),
   requiredPassports: StringList.default([]),
   requireFreshSnapshot: z.boolean().default(false),
+  minPrincipalSybilResistance: SybilResistanceSchema.default("NONE"),
+  requireIntentMandate: z.boolean().default(false),
 });
 
 export const AgentPolicyModeSchema = z.enum([
@@ -185,7 +190,7 @@ export const ProviderPassportSchema = z.strictObject({
 
 export type ProviderPassport = z.infer<typeof ProviderPassportSchema>;
 
-const ProviderSchema = z.strictObject({
+export const ProviderSchema = z.strictObject({
   id: Id,
   slug: z.string().min(1).max(120),
   name: z.string().min(1).max(300),
@@ -193,6 +198,9 @@ const ProviderSchema = z.strictObject({
   tier: ProviderTierSchema,
   status: z.string().min(1).max(80),
   isTrusted: z.boolean(),
+  isMultiTenant: z.boolean().default(false),
+  sybilResistance: SybilResistanceSchema.default("LOW"),
+  domainAgeDays: z.number().int().min(0).nullable().default(null),
   trustScore: z.number().int(),
   abuseScore: z.number().int(),
   identityConfidence: z.number().int(),
@@ -237,6 +245,23 @@ export const DdosConfigSchema = z.strictObject({
 
 export type BundleDdosConfig = z.infer<typeof DdosConfigSchema>;
 
+export const ThreatSanctionPrincipalSchema = z.strictObject({
+  anchorId: z.string().min(1).max(160),
+  action: z.enum(["BLOCK", "QUARANTINE"]),
+  abuseScore: z.number().int().min(0).max(100).default(100),
+  expiresAt: Timestamp.nullable().default(null),
+});
+
+export const ThreatDeltaPayloadSchema = z.strictObject({
+  sequence: Counter.default("0"),
+  generatedAt: Timestamp.optional(),
+  revokedKeyLocators: z.array(z.string().min(1).max(900)).max(200_000).default([]),
+  sanctionedPrincipals: z.array(ThreatSanctionPrincipalSchema).max(200_000).default([]),
+  revokedMandateIds: z.array(z.string().min(1).max(200)).max(200_000).default([]),
+});
+
+export type ThreatDeltaPayload = z.infer<typeof ThreatDeltaPayloadSchema>;
+
 export const BundleSchema = z
   .strictObject({
     schemaVersion: z.literal(2),
@@ -258,6 +283,7 @@ export const BundleSchema = z
     passportIssuers: z.array(PassportIssuerSchema).max(100).default([]),
     projectKeys: z.array(ProjectKeySchema).max(1000),
     providers: z.array(ProviderSchema).max(100_000),
+    threatDelta: ThreatDeltaPayloadSchema.optional(),
   })
   .superRefine((bundle, ctx) => {
     if (

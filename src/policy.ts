@@ -1,5 +1,6 @@
 //SDK/src/policy.ts
 import type { Policy } from "./contracts.js";
+import { SYBIL_RESISTANCE_RANK, type ThreeLayerIdentityContext } from "./mandates.js";
 
 export type SignatureSummary = {
   status: "absent" | "valid" | "invalid" | "unavailable";
@@ -53,6 +54,7 @@ export function evaluatePolicy(params: {
   signature: SignatureSummary;
   oauth: OAuthSummary;
   verifiedPassportSchemes?: string[];
+  identity?: ThreeLayerIdentityContext;
 }): AccessDecision {
   const {
     policy,
@@ -62,6 +64,7 @@ export function evaluatePolicy(params: {
     signature,
     oauth,
     verifiedPassportSchemes = [],
+    identity,
   } = params;
 
   const NON_SPOOFING_REASONS = new Set(["unknown_keyid", "unsupported_tag"]);
@@ -82,6 +85,14 @@ export function evaluatePolicy(params: {
     return deny("provider_blocked");
   }
 
+  if (identity?.principal.sanctioned) {
+    return deny("principal_blocked");
+  }
+
+  if (identity?.intentMandate.present && identity.intentMandate.constraintCheck === "violated") {
+    return deny(identity.intentMandate.violationReason ?? "intent_mandate_violated");
+  }
+
   const matching = policy.rules.filter((rule) => matches(rule.actions, action) && matches(rule.tools, tool));
   const explicitDeny = matching.find((rule) => rule.effect === "DENY");
 
@@ -97,6 +108,8 @@ export function evaluatePolicy(params: {
   let blockedByFreshness = false;
   let blockedByReputation = false;
   let blockedByPassport = false;
+  let blockedByPrincipal = false;
+  let blockedByMandate = false;
 
   for (const rule of matching) {
     if (rule.effect !== "ALLOW") {
@@ -116,6 +129,21 @@ export function evaluatePolicy(params: {
       continue;
     }
 
+    if (rule.minPrincipalSybilResistance !== "NONE") {
+      const actualSybil = identity?.principal.sybilResistance ?? "NONE";
+      if (SYBIL_RESISTANCE_RANK[actualSybil] < SYBIL_RESISTANCE_RANK[rule.minPrincipalSybilResistance]) {
+        blockedByPrincipal = true;
+        continue;
+      }
+    }
+
+    if (rule.requireIntentMandate) {
+      if (!identity?.intentMandate.verified || identity.intentMandate.constraintCheck !== "satisfied") {
+        blockedByMandate = true;
+        continue;
+      }
+    }
+
     const needsSignature = rule.credential === "signature" || rule.credential === "signature_and_oauth";
     const needsOAuth = rule.credential === "oauth" || rule.credential === "signature_and_oauth";
 
@@ -127,7 +155,7 @@ export function evaluatePolicy(params: {
       continue;
     }
 
-if (rule.minTrustScore > 0 || rule.maxAbuseScore < 100) {
+    if (rule.minTrustScore > 0 || rule.maxAbuseScore < 100) {
       if (signature.status === "valid") {
         if (!signature.provider) {
           if (rule.minTrustScore > 0) {
@@ -136,7 +164,10 @@ if (rule.minTrustScore > 0 || rule.maxAbuseScore < 100) {
           }
         } else {
           const trustScore = signature.provider.trustScore ?? 0;
-          const abuseScore = signature.provider.abuseScore ?? 0;
+          const abuseScore = Math.max(
+            signature.provider.abuseScore ?? 0,
+            identity?.principal.principalAbuseScore ?? 0,
+          );
 
           if (trustScore < rule.minTrustScore || abuseScore > rule.maxAbuseScore) {
             blockedByReputation = true;
@@ -219,10 +250,14 @@ if (rule.minTrustScore > 0 || rule.maxAbuseScore < 100) {
   return deny(
     blockedByFreshness
       ? "fresh_snapshot_required"
-      : blockedByPassport
-        ? "passport_required"
-        : blockedByReputation
-          ? "reputation_threshold_not_met"
-          : "no_satisfied_allow_rule",
+      : blockedByMandate
+        ? "intent_mandate_required"
+        : blockedByPrincipal
+          ? "principal_anchor_required"
+          : blockedByPassport
+            ? "passport_required"
+            : blockedByReputation
+              ? "reputation_threshold_not_met"
+              : "no_satisfied_allow_rule",
   );
 }

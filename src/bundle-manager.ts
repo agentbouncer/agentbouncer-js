@@ -1,8 +1,9 @@
 //SDK/src/bundle-manager.ts
 import { compactVerify, decodeProtectedHeader, importJWK } from "jose";
 import { createHash } from "node:crypto";
-import { BundleSchema, PublicJwkSchema } from "./contracts.js";
-import type { PolicyBundle } from "./contracts.js";
+import { getCompiledBundleIndex } from "./bundle-index.js";
+import { BundleSchema, PublicJwkSchema, ThreatDeltaPayloadSchema } from "./contracts.js";
+import type { PolicyBundle, ThreatDeltaPayload } from "./contracts.js";
 import type { PolicySnapshotStore } from "./snapshot-store.js";
 import { readLimitedJson } from "./read-limited-json.js";
 
@@ -11,6 +12,8 @@ export type PolicyBundleManagerOptions = {
   projectId: string;
   bundleIssuer: string;
   bundleUrl: string;
+  threatDeltaUrl?: string;
+  threatDeltaIntervalMs?: number;
   trustedBundlePublicKeys: Record<string, Record<string, unknown>>;
   snapshotStore: PolicySnapshotStore;
   syncMode: "background" | "request";
@@ -51,8 +54,13 @@ export class PolicyBundleManager {
   private bundle: PolicyBundle | null = null;
   private signedBundle: string | null = null;
   private etag: string | null = null;
+  private threatEtag: string | null = null;
+  private threatSequence = 0n;
+  private latestThreatDelta: ThreatDeltaPayload | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private threatTimer: ReturnType<typeof setInterval> | null = null;
   private refreshPromise: Promise<void> | null = null;
+  private threatRefreshPromise: Promise<void> | null = null;
   private nextRefreshAt = 0;
   private started = false;
   private closed = false;
@@ -79,13 +87,12 @@ export class PolicyBundleManager {
     } catch {}
   }
 
-  private async validate(
+  private async verifyEd25519JwsPayload(
     signed: string,
-    options?: { checkRollback?: boolean },
-  ): Promise<{ bundle: PolicyBundle; kid: string }> {
-    const checkRollback = options?.checkRollback ?? true;
-
-    if (Buffer.byteLength(signed, "utf8") > 32 * 1024 * 1024) {
+    expectedTyp: string,
+    maxBytes: number,
+  ): Promise<{ payloadText: string; kid: string }> {
+    if (Buffer.byteLength(signed, "utf8") > maxBytes) {
       throw new Error("snapshot_too_large");
     }
 
@@ -93,7 +100,7 @@ export class PolicyBundleManager {
 
     if (
       header.alg !== "EdDSA" ||
-      header.typ !== "agentbouncer-policy-bundle+jws" ||
+      header.typ !== expectedTyp ||
       typeof header.kid !== "string" ||
       !Object.hasOwn(this.trustedKeys, header.kid)
     ) {
@@ -111,9 +118,24 @@ export class PolicyBundleManager {
       algorithms: ["EdDSA"],
     });
 
-    const bundle = BundleSchema.parse(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(verified.payload)),
+    return {
+      payloadText: new TextDecoder("utf-8", { fatal: true }).decode(verified.payload),
+      kid: header.kid,
+    };
+  }
+
+  private async validate(
+    signed: string,
+    options?: { checkRollback?: boolean },
+  ): Promise<{ bundle: PolicyBundle; kid: string }> {
+    const checkRollback = options?.checkRollback ?? true;
+    const { payloadText, kid } = await this.verifyEd25519JwsPayload(
+      signed,
+      "agentbouncer-policy-bundle+jws",
+      32 * 1024 * 1024,
     );
+
+    const bundle = BundleSchema.parse(JSON.parse(payloadText));
 
     if (bundle.issuer !== this.options.bundleIssuer || bundle.projectId !== this.options.projectId) {
       throw new Error("bundle_context_mismatch");
@@ -136,8 +158,44 @@ export class PolicyBundleManager {
       }
     }
 
-    return { bundle, kid: header.kid };
+    return { bundle, kid };
   }
+
+private async validateThreatDelta(signed: string): Promise<ThreatDeltaPayload> {
+  const { payloadText } = await this.verifyEd25519JwsPayload(
+    signed,
+    "agentbouncer-threat-delta+jws",
+    4 * 1024 * 1024,
+  );
+  const parsed = JSON.parse(payloadText) as Record<string, unknown>;
+  if (parsed.issuer !== this.options.bundleIssuer) {
+    throw new Error("threat_delta_issuer_mismatch");
+  }
+  const delta = ThreatDeltaPayloadSchema.parse({
+    sequence: parsed.sequence,
+    generatedAt: parsed.generatedAt,
+    revokedKeyLocators: parsed.revokedKeyLocators,
+    sanctionedPrincipals: parsed.sanctionedPrincipals,
+    revokedMandateIds: parsed.revokedMandateIds,
+  });
+
+  if (delta.generatedAt) {
+    const genMs = Date.parse(delta.generatedAt);
+    if (genMs > Date.now() + 30_000) {
+      throw new Error("threat_delta_generated_in_future");
+    }
+    if (Date.now() - genMs > this.options.maxOfflineMs) {
+      throw new Error("threat_delta_stale_expired");
+    }
+  }
+
+  const incomingSeq = BigInt(delta.sequence);
+  if (incomingSeq < this.threatSequence) {
+    throw new Error("threat_delta_rollback_detected");
+  }
+
+  return delta;
+}
 
   private assertUsable(bundle: PolicyBundle) {
     const limit = Math.min(
@@ -156,6 +214,19 @@ export class PolicyBundleManager {
     this.bundleKeyId = kid;
     this.bundleSha256 = createHash("sha256").update(signed, "utf8").digest("hex");
     this.etag = etag;
+
+    const compiled = getCompiledBundleIndex(bundle);
+    if (bundle.threatDelta) {
+      const bSeq = BigInt(bundle.threatDelta.sequence);
+      if (bSeq >= this.threatSequence) {
+        this.threatSequence = bSeq;
+        this.latestThreatDelta = bundle.threatDelta;
+      } else if (this.latestThreatDelta) {
+        compiled.applyThreatDelta(this.latestThreatDelta);
+      }
+    } else if (this.latestThreatDelta) {
+      compiled.applyThreatDelta(this.latestThreatDelta);
+    }
   }
 
   async start() {
@@ -230,8 +301,20 @@ export class PolicyBundleManager {
       },
       this.options.syncIntervalMs * (0.9 + Math.random() * 0.2),
     );
-
     this.timer.unref?.();
+
+    const deltaInterval = this.options.threatDeltaIntervalMs ?? 15_000;
+    if (this.options.threatDeltaUrl && deltaInterval >= 1_000) {
+      this.threatTimer = setInterval(
+        () => {
+          void this.refreshThreatDelta().catch((error) => {
+            this.report(error);
+          });
+        },
+        deltaInterval * (0.9 + Math.random() * 0.2),
+      );
+      this.threatTimer.unref?.();
+    }
   }
 
   refresh(): Promise<void> {
@@ -259,6 +342,75 @@ export class PolicyBundleManager {
       });
 
     return this.refreshPromise;
+  }
+
+  refreshThreatDelta(): Promise<void> {
+    if (this.closed) {
+      return Promise.reject(new Error("bundle_manager_closed"));
+    }
+    if (!this.options.threatDeltaUrl) {
+      return Promise.resolve();
+    }
+    if (this.threatRefreshPromise) {
+      return this.threatRefreshPromise;
+    }
+
+    this.threatRefreshPromise = this.performThreatDeltaRefresh().finally(() => {
+      this.threatRefreshPromise = null;
+    });
+
+    return this.threatRefreshPromise;
+  }
+
+  private async performThreatDeltaRefresh() {
+    if (!this.options.threatDeltaUrl) return;
+
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      authorization: `Bearer ${this.options.apiKey}`,
+    };
+
+    if (this.threatEtag) {
+      headers["if-none-match"] = this.threatEtag;
+    }
+
+    const response = await this.options.fetch(this.options.threatDeltaUrl, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(5000)]),
+    });
+
+    if (response.status === 304 || response.status === 404) {
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(`threat_delta_download_failed:${response.status}`);
+    }
+
+    const body = await readLimitedJson(response, 4 * 1024 * 1024);
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      !("signedDelta" in body) ||
+      typeof body.signedDelta !== "string"
+    ) {
+      throw new Error("invalid_threat_delta_response");
+    }
+
+    const delta = await this.validateThreatDelta(body.signedDelta);
+    if (this.closed) return;
+
+    this.threatSequence = BigInt(delta.sequence);
+    this.latestThreatDelta = delta;
+    this.threatEtag = response.headers.get("etag");
+
+    if (this.bundle) {
+      getCompiledBundleIndex(this.bundle).applyThreatDelta(delta);
+    }
   }
 
   async refreshForRequest(): Promise<void> {
@@ -351,6 +503,7 @@ export class PolicyBundleManager {
       signedBundle: this.signedBundle,
       bundleSha256: this.bundleSha256,
       bundleKeyId: this.bundleKeyId,
+      threatSequence: this.threatSequence.toString(),
       fresh: Date.now() < Date.parse(this.bundle.refreshAfter),
     };
   }
@@ -365,6 +518,14 @@ export class PolicyBundleManager {
       this.timer = null;
     }
 
-    await this.refreshPromise?.catch(() => {});
+    if (this.threatTimer) {
+      clearInterval(this.threatTimer);
+      this.threatTimer = null;
+    }
+
+    await Promise.all([
+      this.refreshPromise?.catch(() => {}),
+      this.threatRefreshPromise?.catch(() => {}),
+    ]);
   }
 }
